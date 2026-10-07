@@ -16,17 +16,24 @@
           <button type="button" data-step="image" class="active"><b>1</b> Image &amp; tones</button>
           <button type="button" data-step="board"><b>2</b> Board</button>
         </nav>
+        <div class="group history">
+          <button id="undo" class="btn" type="button" disabled title="Undo (Ctrl/⌘+Z)" aria-label="Undo"><span class="icon" aria-hidden="true">↶</span><span class="wide-only"> Undo</span></button>
+          <button id="redo" class="btn" type="button" disabled title="Redo (Ctrl/⌘+Shift+Z)" aria-label="Redo"><span class="icon" aria-hidden="true">↷</span><span class="wide-only"> Redo</span></button>
+        </div>
         <div class="spacer"></div>
         <div class="group">
           <button id="open-project" class="btn" type="button">Open project</button>
           <button id="save-project" class="btn" type="button">Save project</button>
           <input id="project-file" type="file" accept=".json,application/json" hidden />
         </div>
-        <div class="group export">
-          <span>Export</span>
-          <button id="export-gerber" class="btn primary" type="button" title="Gerber + drill files for a PCB factory (ZIP)">Gerber</button>
-          <button id="export-svg" class="btn" type="button" title="Board artwork at real size">SVG</button>
-          <button id="export-json" class="btn" type="button" title="Board model + parameters">JSON</button>
+        <div class="menu" id="export-menu">
+          <button class="btn primary menu-toggle" type="button" aria-haspopup="menu" aria-expanded="false">Export <span aria-hidden="true">▾</span></button>
+          <div class="menu-panel align-right" role="menu">
+            <button id="export-gerber" class="menu-item" type="button" role="menuitem"><b>Gerber</b><small>Fab files for JLCPCB, PCBWay… (ZIP)</small></button>
+            <button id="export-kicad" class="menu-item" type="button" role="menuitem"><b>KiCad</b><small>Board + project with nets and design rules (ZIP)</small></button>
+            <button id="export-svg" class="menu-item" type="button" role="menuitem"><b>SVG</b><small>Artwork of the side shown, at real size</small></button>
+            <button id="export-json" class="menu-item" type="button" role="menuitem"><b>JSON</b><small>Board model and all settings</small></button>
+          </div>
         </div>
       </header>
 
@@ -58,7 +65,7 @@
           </div>
           <div class="image-footer">
             <div id="tone-legend"></div>
-            <button id="to-board" class="btn primary" type="button">Continue to board →</button>
+            <button id="to-board" class="btn primary update stage-action" type="button" title="Ctrl/⌘+Enter updates after a change">Continue to board →</button>
           </div>
           <div class="drop-hint">Drop image to load</div>
         </main>
@@ -82,12 +89,17 @@
               <button type="button" data-mode="real" class="active">Realistic</button>
               <button type="button" data-mode="layers">Layers</button>
             </div>
-            <div id="layer-chips" class="chips"></div>
+            <!-- Inline on wide windows; folds into a "Show" menu on narrow ones. -->
+            <div class="menu chips-menu" id="layers-menu">
+              <button class="btn menu-toggle" type="button" aria-haspopup="true" aria-expanded="false">Show <span aria-hidden="true">▾</span></button>
+              <div id="layer-chips" class="chips menu-panel"></div>
+            </div>
             <div class="spacer"></div>
             <button id="fit" class="btn" type="button">Fit</button>
           </div>
           <div id="viewer"></div>
           <div id="viewer3d" hidden></div>
+          <button id="update-board" class="btn primary update stage-action" type="button" disabled title="Generate the board from the current settings (Ctrl/⌘+Enter)">Update</button>
           <div class="drop-hint">Drop image to load</div>
         </main>
       </section>

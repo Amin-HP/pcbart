@@ -1,7 +1,7 @@
 // Fill textures for tone regions that aren't contour traces: hatching (copper grid or
 // silkscreen), halftone silkscreen dots, silkscreen contour lines, via rings, via
 // fields and mazes. Regions come in as Clipper paths; output is in mm.
-import { fromClip, offset, clipLines, pointInPolys } from '../geom/clip.js';
+import { fromClip, offset, clipLines, pointInPolys, separatePieces } from '../geom/clip.js';
 import { bbox, cumulativeClosed, pointAtClosed } from '../geom/polyline.js';
 import { contourRings } from './contourFill.js';
 
@@ -30,9 +30,10 @@ export function hatch(region, pitch, angle) {
   return clipLines(lines, region);
 }
 
-// Copper crosshatch with a border trace, like a hatched copper zone.
+// Copper crosshatch with a border trace, like a hatched copper zone. Each piece of the
+// region is its own piece of copper, so pieces keep the clearance between their traces.
 export function copperGrid(region, p) {
-  const inner = offset(region, -p.gridWidth / 2, 'miter', 4);
+  const inner = separatePieces(offset(region, -p.gridWidth / 2, 'miter', 4), p.clearance + p.gridWidth);
   const lines = [...hatch(inner, p.gridPitch, 45), ...hatch(inner, p.gridPitch, 135)];
   const border = fromClip(inner);
   return [
@@ -130,10 +131,22 @@ export function maze(copper, p, rng, netPrefix, viaOk = () => true) {
     }
   }
   const DIRS = [[1, 0], [0, 1], [-1, 0], [0, -1]];
+  // The whole link must be inside, not just its ends: a link can cut across a notch (a
+  // keep-out disc around a via on the other side) between two nodes outside it. Points
+  // every tenth of a cell leave at most ~1 µm unseen against a via-sized notch.
+  const linkOk = new Map();
   const step = (n, d) => {
     const m = nodes.get(key(n.i + DIRS[d][0], n.j + DIRS[d][1]));
-    // The link's midpoint must be inside too (no shortcuts across notches).
-    return m && pointInPolys((n.x + m.x) / 2, (n.y + m.y) / 2, inner) ? m : null;
+    return m && linkInside(n, m) ? m : null;
+  };
+  const linkInside = (a, b) => {
+    const k = key(a.i, a.j) < key(b.i, b.j) ? `${key(a.i, a.j)}-${key(b.i, b.j)}` : `${key(b.i, b.j)}-${key(a.i, a.j)}`;
+    if (!linkOk.has(k)) {
+      let ok = true;
+      for (let t = 1; t < 10 && ok; t++) ok = pointInPolys(a.x + ((b.x - a.x) * t) / 10, a.y + ((b.y - a.y) * t) / 10, inner);
+      linkOk.set(k, ok);
+    }
+    return linkOk.get(k);
   };
 
   // Spanning forest by randomised depth-first search.

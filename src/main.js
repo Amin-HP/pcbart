@@ -5,9 +5,11 @@ import { loadImageFile, loadImageUrl, imageToDataUrl, rasterize } from './image/
 import { toGray, toneThresholds } from './image/raster.js';
 import { SAMPLES } from './samples.js';
 import { generate } from './gen/generate.js';
+import { legacyPartList } from './gen/components.js';
 import { renderSVG } from './render/svg2d.js';
 import { Viewer2D } from './render/viewer2d.js';
 import { fabricationFiles } from './export/gerber.js';
+import { kicadFiles } from './export/kicad.js';
 import { zip } from './export/zip.js';
 import { download } from './export/download.js';
 
@@ -46,7 +48,14 @@ const LAYER_CHIPS = [
 let projectName = 'pcb-art';
 let result = null;
 let refit = true;
-let timer = 0;
+// Setting changes don't regenerate (a big board can take seconds): they mark the board
+// out of date and turn the step's main button into Update. Loading an image or project
+// and moving parts do regenerate. `generatedKey` is the settings the shown board was
+// made from, so undoing back to them needs no update.
+let generatedKey = null;
+let queued = false;
+let statsLine = '';
+let imageCount = 0; // ids for loaded images, so settingsKey() can tell images apart
 // Parts the user moved or rotated, by reference, in shape coordinates.
 let placement = {};
 let viewer3d = null; // created on first visit to the 3D tab
@@ -70,7 +79,8 @@ const findPart = (ref) => result?.board.components.find((c) => c.ref === ref);
 function setPlacement(c, x, y, rotation) {
   const { offset } = result.board;
   placement = { ...placement, [c.ref]: { footprint: c.footprint, x: x - offset.x, y: y - offset.y, rotation } };
-  schedule(0);
+  recordChange();
+  regenerate();
 }
 
 // ---- controls ----------------------------------------------------------
@@ -78,25 +88,25 @@ function setPlacement(c, x, y, rotation) {
 const boardControls = buildControls(() => $('#controls-board'), SCHEMA.filter((s) => s.step === 'board'), state, (p) => {
   if (p.key === 'resetPlacement') {
     placement = {};
-    schedule(0);
+    recordChange();
+    regenerate();
     return;
   }
+  recordChange();
   // Finish-only changes don't need a new board, just a redraw.
-  if (['maskColor', 'finish'].includes(p.key)) draw();
-  else schedule();
+  if (DRAW_ONLY.includes(p.key)) draw();
+  else markPending();
 });
 
 for (const name of SIDES) {
   const side = sides[name];
   side.ui = sidePanel(name);
   side.controls = buildControls(() => side.ui.controls, SCHEMA.filter((s) => s.step === 'image'), side.params, (p) => {
-    if (p.key === 'autoTones') {
-      autoTones(name);
-      schedule(0);
-      return;
-    }
-    if (p.reload) rasterizeSide(name);
-    schedule();
+    if (p.key === 'autoTones') autoTones(name);
+    // Re-reading the image at a new resolution is slow too; it waits for Update.
+    if (p.reload) side.stale = true;
+    recordChange();
+    markPending();
   });
 }
 
@@ -135,11 +145,12 @@ function sidePanel(name) {
 // ---- layers and sides in step 1 -----------------------------------------
 
 function setLayerCount(n) {
-  state.layers = n;
+  boardControls.set('layers', n);
   if (n === 1) view.imageSide = 'top';
   syncSideUi();
   refit = refit3d = true;
-  schedule(0);
+  recordChange();
+  markPending();
 }
 
 function setImageSide(name) {
@@ -170,6 +181,7 @@ async function setImage(name, url, label, options = {}) {
   const stored = options.stored ? url : imageToDataUrl(await loadImageUrl(url, label));
   side.image = await loadImageUrl(stored, label);
   side.imageUrl = stored;
+  side.imageId = ++imageCount;
   side.name = label;
   side.ui.label.textContent = label;
   if (name === 'top') {
@@ -180,11 +192,12 @@ async function setImage(name, url, label, options = {}) {
   rasterizeSide(name);
   if (!options.keepTones) autoTones(name);
   refit = refit3d = true;
-  schedule(0);
+  recordChange();
+  regenerate();
 }
 
 function clearImage(name) {
-  Object.assign(sides[name], { image: null, imageUrl: null, name: '', source: null });
+  Object.assign(sides[name], { image: null, imageUrl: null, imageId: null, name: '', source: null });
   sides[name].ui.label.textContent = '';
   sides[name].ui.sample.value = '';
 }
@@ -192,10 +205,12 @@ function clearImage(name) {
 const slug = (s) => s.replace(/\.[a-z0-9]+$/i, '').replace(/\(sample\)/i, '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'pcb-art';
 
 // The bottom image is mirrored: it is seen from below, so it reads correctly when the
-// board is turned over.
+// board is turned over. A side's "Mirror image" setting flips it once more.
 function rasterizeSide(name) {
   const side = sides[name];
-  if (side.image) side.source = rasterize(side.image, side.params.workRes, { flipX: name === 'bottom' });
+  const flipX = (name === 'bottom') !== !!side.params.mirror;
+  if (side.image) side.source = rasterize(side.image, side.params.workRes, { flipX });
+  side.stale = false;
 }
 
 // Splits a side's histogram into its current number of tones.
@@ -263,8 +278,11 @@ async function openProject(file) {
     if (!saved.top?.image) throw new Error(`${file.name} has no image`);
 
     // Unknown keys are ignored and missing ones fall back to defaults, so older
-    // project files keep opening as parameters are added.
-    for (const key of Object.keys(BOARD_DEFAULTS)) boardControls.set(key, project.params?.[key] ?? BOARD_DEFAULTS[key]);
+    // project files keep opening as parameters are added. Projects from before the part
+    // list had random part counts; they get the list those counts made.
+    const params = { ...project.params };
+    if (!params.partList) params.partList = legacyPartList({ ...BOARD_DEFAULTS, ...params });
+    for (const key of Object.keys(BOARD_DEFAULTS)) boardControls.set(key, params[key] ?? BOARD_DEFAULTS[key]);
     for (const name of SIDES) {
       for (const key of SIDE_KEYS) sides[name].controls.set(key, saved[name]?.params?.[key] ?? SIDE_DEFAULTS[key]);
     }
@@ -279,7 +297,8 @@ async function openProject(file) {
     placement = project.placement ?? {};
     view.imageSide = 'top';
     syncSideUi();
-    schedule(0);
+    clearHistory();
+    regenerate();
   } catch (err) {
     setStatus(`Could not open project: ${err.message}`, true);
   }
@@ -294,13 +313,159 @@ $('#project-file').addEventListener('change', (e) => {
 
 // ---- generate & draw ---------------------------------------------------
 
-function schedule(delay = 40) {
-  clearTimeout(timer);
-  timer = setTimeout(run, delay);
+// Settings that only change how the board is drawn, not the board itself.
+const DRAW_ONLY = ['maskColor', 'finish'];
+
+// Everything the board is generated from, as a string to compare.
+function settingsKey() {
+  const board = Object.fromEntries(Object.entries(state).filter(([k]) => !DRAW_ONLY.includes(k)));
+  return JSON.stringify([board, sides.top.params, sides.bottom.params, placement, sides.top.imageId, sides.bottom.imageId]);
 }
+
+const isPending = () => !!result && settingsKey() !== generatedKey;
+
+function markPending() {
+  if (!result) return regenerate(); // nothing on screen yet
+  syncButtons();
+}
+
+// Generates on the next frame, after "Updating…" has been painted (generation blocks
+// the page until it is done).
+function regenerate() {
+  if (queued) return;
+  queued = true;
+  syncButtons();
+  requestAnimationFrame(() =>
+    setTimeout(() => {
+      queued = false;
+      run();
+    }, 0),
+  );
+}
+
+// The image page's main button is "Continue to board" while the board is up to date and
+// "Update" once a setting changed; the board page has an Update button in the same spot.
+function syncButtons() {
+  const pending = isPending();
+  const next = $('#to-board');
+  next.classList.toggle('pending', pending || queued);
+  next.disabled = queued;
+  next.textContent = queued ? 'Updating…' : pending ? 'Update' : 'Continue to board →';
+  const update = $('#update-board');
+  update.disabled = !pending || queued;
+  update.classList.toggle('pending', pending && !queued);
+  update.textContent = queued ? 'Updating…' : 'Update';
+  $('#undo').disabled = !edits.undo.length;
+  $('#redo').disabled = !edits.redo.length;
+  if (queued) setStatus(`Updating…${statsLine ? ` · ${statsLine}` : ''}`, false);
+  else if (pending) setStatus(`Settings changed · press Update (${isMac ? '⌘' : 'Ctrl'}+Enter) · shown: ${statsLine}`, false);
+  else if (statsLine) setStatus(statsLine, false);
+}
+
+const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+$('#to-board').addEventListener('click', () => (isPending() ? regenerate() : setStep('board')));
+$('#update-board').addEventListener('click', regenerate);
+
+// ---- undo / redo -------------------------------------------------------
+
+// Snapshots of every setting, the images and the moved parts. A burst of changes (one
+// slider drag) is one step: the snapshot from before the burst is what undo goes back to.
+const edits = { undo: [], redo: [] };
+let committed = null; // snapshot of how things are now
+let burst = 0;
+
+function snapshot() {
+  const side = (n) => {
+    const { params, image, imageUrl, imageId, name, source, stale } = sides[n];
+    return { params: { ...params }, image, imageUrl, imageId, name, source, stale };
+  };
+  return { state: { ...state }, sides: { top: side('top'), bottom: side('bottom') }, placement };
+}
+
+function recordChange() {
+  if (committed && !burst) {
+    edits.undo.push(committed);
+    if (edits.undo.length > 100) edits.undo.shift();
+    edits.redo = [];
+  }
+  clearTimeout(burst);
+  burst = setTimeout(() => (burst = 0), 600);
+  committed = snapshot();
+  syncButtons();
+}
+
+function clearHistory() {
+  edits.undo = [];
+  edits.redo = [];
+  committed = snapshot();
+  syncButtons();
+}
+
+function restore(snap) {
+  const drawChanged = DRAW_ONLY.some((k) => state[k] !== snap.state[k]);
+  for (const [k, v] of Object.entries(snap.state)) boardControls.set(k, v);
+  for (const n of SIDES) {
+    const { params, ...rest } = snap.sides[n];
+    for (const [k, v] of Object.entries(params)) sides[n].controls.set(k, v);
+    Object.assign(sides[n], rest);
+    sides[n].ui.label.textContent = rest.name;
+  }
+  placement = snap.placement;
+  if (sides.top.name) {
+    projectName = slug(sides.top.name);
+    $('#project-name').textContent = sides.top.name;
+  }
+  if (!twoLayers()) view.imageSide = 'top';
+  syncSideUi();
+  drawTones();
+  committed = snap;
+  if (drawChanged) draw();
+  syncButtons();
+}
+
+function undo() {
+  if (!edits.undo.length) return;
+  clearTimeout(burst);
+  burst = 0;
+  edits.redo.push(committed);
+  restore(edits.undo.pop());
+}
+
+function redo() {
+  if (!edits.redo.length) return;
+  clearTimeout(burst);
+  burst = 0;
+  edits.undo.push(committed);
+  restore(edits.redo.pop());
+}
+
+$('#undo').addEventListener('click', undo);
+$('#redo').addEventListener('click', redo);
+
+addEventListener('keydown', (e) => {
+  if (!(e.metaKey || e.ctrlKey)) return;
+  // Text and number fields keep their own typing undo.
+  const typing = e.target.matches?.('input[type=text], input[type=number], textarea');
+  const key = e.key.toLowerCase();
+  if (key === 'enter' && isPending()) {
+    e.preventDefault();
+    regenerate();
+  } else if (!typing && key === 'z') {
+    e.preventDefault();
+    if (e.shiftKey) redo();
+    else undo();
+  } else if (!typing && key === 'y') {
+    e.preventDefault();
+    redo();
+  }
+});
 
 function run() {
   if (!sides.top.source) return;
+  for (const name of SIDES) if (sides[name].stale) rasterizeSide(name);
+  // Undo snapshots hold the side as it was; keep the fresh raster in the current one.
+  if (committed) for (const name of SIDES) Object.assign(committed.sides[name], { source: sides[name].source, stale: false });
+  generatedKey = settingsKey();
   try {
     result = generate(
       { top: sides.top.source, bottom: twoLayers() ? sides.bottom.source : null },
@@ -334,12 +499,12 @@ function draw() {
   if (twoLayers() && !sides.bottom.source) warn.push('no bottom image yet');
   if (s.unplaced) warn.push(`${s.unplaced} part${s.unplaced > 1 ? 's' : ''} didn't fit`);
   if (s.overlaps) warn.push(`${s.overlaps} overlapping part${s.overlaps > 1 ? 's' : ''}`);
-  setStatus(
+  statsLine =
     `${board.width.toFixed(1)} × ${board.height.toFixed(1)} mm · ${board.layers === 2 ? 'art on both sides' : 'art on top'} · ` +
-      `${s.components} parts · ${s.tracks} tracks · ${s.vias} vias · ${(s.copperLength / 1000).toFixed(2)} m of trace · ${ms.toFixed(0)} ms` +
-      (warn.length ? ` · ⚠ ${warn.join(', ')}` : ''),
-    false,
-  );
+    `${s.components} parts · ${s.tracks} tracks · ${s.vias} vias${board.layers === 2 ? ` (${s.linkedVias} link both sides)` : ''} · ` +
+    `${(s.copperLength / 1000).toFixed(2)} m of trace · ${ms.toFixed(0)} ms` +
+    (warn.length ? ` · ⚠ ${warn.join(', ')}` : '');
+  syncButtons();
 }
 
 function renderOptions(forExport) {
@@ -390,7 +555,7 @@ const TONE_COLORS = {
   bare: [201, 183, 125],
   none: [44, 48, 56],
 };
-const BACKGROUND = [27, 30, 36];
+const BACKGROUND = [12, 12, 12]; // tone-map background, matches the neutral UI
 const STYLE_LABELS = Object.fromEntries(STYLES);
 
 function drawTones() {
@@ -400,12 +565,14 @@ function drawTones() {
   $('#original-caption').textContent = name === 'bottom' ? 'Original · bottom side' : twoLayers() ? 'Original · top side' : 'Original';
   $('#original').hidden = !side.imageUrl;
   if (side.imageUrl) $('#original').src = side.imageUrl;
+  $('#original').classList.toggle('mirror', !!side.params.mirror);
   $('#original').nextElementSibling.hidden = !!side.imageUrl;
 
   const c = $('#thumb');
   c.hidden = !info;
   c.nextElementSibling.hidden = !!info;
-  // The bottom is generated from a mirrored image; show it the way it was loaded.
+  // The bottom is generated from a mirrored image; flip it back so the tone map matches
+  // the original (with "Mirror image" set, both show mirrored).
   c.classList.toggle('mirror', name === 'bottom');
   if (!info) {
     $('#tone-legend').replaceChildren();
@@ -465,7 +632,6 @@ function setStep(step) {
 }
 
 for (const b of $$('.steps button')) b.addEventListener('click', () => setStep(b.dataset.step));
-$('#to-board').addEventListener('click', () => setStep('board'));
 
 // Which side the board view shows (only offered on two-layer boards).
 function syncBoardSide() {
@@ -541,6 +707,27 @@ for (const b of $$('#toolbar .tabs button')) {
 
 $('#fit').addEventListener('click', () => (view.tab === '3d' ? viewer3d?.fit(view.side) : viewer.fit()));
 
+// ---- menus -------------------------------------------------------------
+
+// A .menu is a toggle button and a panel. Clicking outside or Escape closes it; the export
+// menu also closes when a format is chosen (the layer menu stays open for several toggles).
+function setMenu(menu, open) {
+  menu.classList.toggle('open', open);
+  menu.querySelector('.menu-toggle').setAttribute('aria-expanded', String(open));
+}
+for (const menu of $$('.menu')) {
+  menu.querySelector('.menu-toggle').addEventListener('click', () => setMenu(menu, !menu.classList.contains('open')));
+}
+addEventListener('pointerdown', (e) => {
+  for (const menu of $$('.menu.open')) if (!menu.contains(e.target)) setMenu(menu, false);
+});
+addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') for (const menu of $$('.menu.open')) setMenu(menu, false);
+});
+$('#export-menu .menu-panel').addEventListener('click', (e) => {
+  if (e.target.closest('.menu-item')) setMenu($('#export-menu'), false);
+});
+
 // ---- export ------------------------------------------------------------
 
 $('#export-gerber').addEventListener('click', () => {
@@ -554,6 +741,11 @@ $('#export-gerber').addEventListener('click', () => {
       (warn.length ? ` · ⚠ check with your fab: ${warn.join(', ')}` : ' · ready to upload to a PCB fab'),
     false,
   );
+});
+$('#export-kicad').addEventListener('click', () => {
+  if (!result) return;
+  download(`${projectName}-kicad.zip`, zip(kicadFiles(result.board, projectName)), 'application/zip');
+  setStatus(`Exported ${projectName}-kicad.zip · open ${projectName}.kicad_pro in KiCad 8 or later`, false);
 });
 $('#export-svg').addEventListener('click', () => {
   if (result) download(`${projectName}${view.side === 'bottom' ? '-bottom' : ''}.svg`, renderOptions(true), 'image/svg+xml');

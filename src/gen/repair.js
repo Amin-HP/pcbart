@@ -7,6 +7,18 @@
 // Art vias (`art: true`) are dropped when no remaining track ends at them.
 
 export function repairClearance(tracks, vias, pads, p) {
+  // A trace is allowed near the via it ends at. Cutting it elsewhere can drop that end and
+  // leave a piece stopping just short of the via, so passes repeat until nothing is cut.
+  let out = repairPass(tracks, vias, pads, p);
+  let repairs = out.repairs;
+  for (let pass = 0; pass < 4 && out.repairs; pass++) {
+    out = repairPass(out.tracks, out.vias, pads, p);
+    repairs += out.repairs;
+  }
+  return { ...out, repairs };
+}
+
+function repairPass(tracks, vias, pads, p) {
   const c = p.clearance;
   const gap = Math.max(p.gap, p.traceWidth + c);
   const T = tracks.map(prepare);

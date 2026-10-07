@@ -33,7 +33,13 @@ function openNecks(region, width) {
 // so they keep clearance from the via pad. `viaOk(x, y)` says whether a via pad
 // centred there stays inside the area this fill may use (clear of parts and of
 // neighbouring tone regions).
-export function cutRings(rings, p, rng, viaOk = () => true) {
+//
+// `anchors` are vias that already exist (placed by the other side of the board). They
+// are obstacles like this fill's own vias, and a ring that passes within a pad radius of
+// one runs into it: the trace stops at the ring point nearest the via and a short stub,
+// under the pad, reaches the via centre. That connects the two sides. `linked` lists the
+// anchors a trace ends at.
+export function cutRings(rings, p, rng, viaOk = () => true, anchors = []) {
   const keepOut = p.viaDiameter / 2 + p.clearance + p.traceWidth / 2; // via centre → trace centreline
   const viaPitch = p.viaDiameter + p.clearance; // via centre → via centre
   // A break must leave at least clearance between the two round trace ends.
@@ -47,6 +53,14 @@ export function cutRings(rings, p, rng, viaOk = () => true) {
     const cum = cumulativeClosed(ring.pts);
     const L = cum[cum.length - 1];
     if (L >= p.minPiece) rs.push({ pts: ring.pts, cum, L, bbox: bbox(ring.pts), events: [] });
+  }
+
+  // 0. Anchors go in first, so this fill's own vias keep their pitch from them.
+  for (const a of anchors) {
+    const hit = nearestOnRing(rs, a.x, a.y, p.viaDiameter / 2);
+    const via = { x: a.x, y: a.y, ring: hit ? hit.ri : -1, s: hit?.s, attached: false, anchor: a };
+    grid.add(via);
+    if (hit) rs[hit.ri].events.push({ type: 'via', s: hit.s, via });
   }
 
   // 1. Choose where each ring is broken and where it ends in a via.
@@ -91,7 +105,7 @@ export function cutRings(rings, p, rng, viaOk = () => true) {
       }
     }
 
-    const viaStarts = r.events.filter((e) => e.type === 'via').map((e) => e.s);
+    const viaStarts = r.events.filter((e) => e.type === 'via').map((e) => e.via);
     const merged = widenCuts(r, mergeIntervals(cuts), gap, keepOut, viaStarts);
     if (!merged.length) {
       tracks.push({ pts: r.pts, closed: true });
@@ -101,22 +115,60 @@ export function cutRings(rings, p, rng, viaOk = () => true) {
       const a = merged[k][1];
       const b = k + 1 < merged.length ? merged[k + 1][0] : merged[0][0] + r.L;
       if (b - a < p.minPiece) continue;
-      tracks.push({ pts: sliceClosed(r.pts, r.cum, a, b), closed: false });
+      const pts = sliceClosed(r.pts, r.cum, a, b);
       const end = b >= r.L ? b - r.L : b;
       for (const e of r.events) {
-        if (e.type === 'via' && Math.abs(end - e.s) < 1e-6) e.via.attached = true;
+        if (e.type !== 'via' || Math.abs(end - e.s) >= 1e-6) continue;
+        e.via.attached = true;
+        // An anchor sits off the ring: the stub to its centre.
+        const last = pts[pts.length - 1];
+        if (e.via.anchor && Math.hypot(last[0] - e.via.x, last[1] - e.via.y) > 1e-6) pts.push([e.via.x, e.via.y]);
       }
+      tracks.push({ pts, closed: false });
     }
   });
 
-  // A via whose approaching trace got cut away (or was too short) is dropped.
+  // A via whose approaching trace got cut away (or was too short) is dropped; an anchor
+  // stays (it belongs to the other side) but isn't linked.
   return {
     ringCount: rs.length,
     tracks: tracks.map((t) => ({ layer: 'F.Cu', width: p.traceWidth, ...t })),
     vias: vias
       .filter((v) => v.attached)
       .map((v) => ({ x: v.x, y: v.y, diameter: p.viaDiameter, drill: p.viaDrill })),
+    linked: grid.all().filter((v) => v.anchor && v.attached).map((v) => v.anchor),
   };
+}
+
+// The anchors (points with x, y) that some ring passes within `reach` of, as a ring
+// point between its corners (so the stub to the anchor leaves the ring square-on).
+export function anchorsNearRings(rings, anchors, reach) {
+  const rs = rings.map((ring) => ({ pts: ring.pts, cum: cumulativeClosed(ring.pts), bbox: bbox(ring.pts) }));
+  return anchors.filter((a) => nearestOnRing(rs, a.x, a.y, reach));
+}
+
+// Nearest point within `reach` of (x, y) on any ring, strictly inside one segment:
+// { ri, s } (ring index, arc length) or null.
+function nearestOnRing(rs, x, y, reach) {
+  let best = null, bestD = reach;
+  rs.forEach((r, ri) => {
+    const [x0, y0, x1, y1] = r.bbox;
+    if (x < x0 - reach || x > x1 + reach || y < y0 - reach || y > y1 + reach) return;
+    const n = r.pts.length;
+    for (let i = 0; i < n; i++) {
+      const a = r.pts[i], b = r.pts[(i + 1) % n];
+      const dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy);
+      if (l < 1e-9) continue;
+      const t = ((x - a[0]) * dx + (y - a[1]) * dy) / (l * l);
+      if (t <= 0 || t >= 1) continue;
+      const d = Math.abs((x - a[0]) * dy - (y - a[1]) * dx) / l;
+      if (d <= bestD) {
+        bestD = d;
+        best = { ri, s: r.cum[i] + t * l };
+      }
+    }
+  });
+  return best;
 }
 
 // Arc-length intervals where a closed ring passes within radius R of (cx, cy).
@@ -158,14 +210,14 @@ function discIntervals(pts, cum, cx, cy, R) {
 // in a straight line to the trace on the other side of the cut than along the ring.
 // Widen such cuts until each end is `gap` from the other side. A cut that starts at a
 // via keeps its start (the trace runs into the via) and only grows forward, until the
-// far side is `keepOut` from the via.
+// far side is `keepOut` from the via centre (`viaStarts` are the ring's vias, { s, x, y }).
 function widenCuts(r, cuts, gap, keepOut, viaStarts) {
   const step = 0.05;
   const reach = 2 * keepOut + gap;
   const widened = [];
   for (const [a0, b0] of cuts) {
     let a = a0, b = b0;
-    const atVia = viaStarts.some((s) => Math.abs(s - a0) < 1e-6);
+    const atVia = viaStarts.find((v) => Math.abs(v.s - a0) < 1e-6);
     const need = atVia ? keepOut : gap;
     for (let i = 0; i < 400 && b - a < r.L - reach; i++) {
       const an = mod(a, r.L), bn = mod(b, r.L);
@@ -174,7 +226,7 @@ function widenCuts(r, cuts, gap, keepOut, viaStarts) {
       const before = sliceClosed(r.pts, r.cum, an - reach + r.L, an + r.L);
       const after = sliceClosed(r.pts, r.cum, bn, bn + reach);
       const d = atVia
-        ? polylineDistance(pa, after)
+        ? polylineDistance([atVia.x, atVia.y], after)
         : Math.min(polylineDistance(pb, before), polylineDistance(pa, after));
       if (d >= need - 1e-9) break;
       if (!atVia) a -= step;
@@ -268,5 +320,8 @@ class PointGrid {
   }
   hasNear(x, y, r) {
     return this.query(x - r, y - r, x + r, y + r).some((q) => (q.x - x) ** 2 + (q.y - y) ** 2 < r * r);
+  }
+  all() {
+    return [...this.cells.values()].flat();
   }
 }

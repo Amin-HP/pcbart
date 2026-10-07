@@ -1,4 +1,11 @@
 // Every generator/finish parameter, with its UI control. Lengths are in mm.
+import { FOOTPRINTS } from './board/footprints.js';
+
+// Footprints for the part list, grouped as the menu shows them.
+const PART_GROUPS = [
+  ['Chips', Object.keys(FOOTPRINTS).filter((k) => !['resistor', 'capacitor'].includes(FOOTPRINTS[k].kind))],
+  ['Resistors & capacitors', Object.keys(FOOTPRINTS).filter((k) => ['resistor', 'capacitor'].includes(FOOTPRINTS[k].kind))],
+].map(([group, keys]) => [group, keys.map((k) => [k, FOOTPRINTS[k].label])]);
 
 // Textures a tone can be drawn with, and the layers each one uses.
 export const STYLES = [
@@ -33,6 +40,7 @@ export const SCHEMA = [
       { key: 'workRes', label: 'Resolution', type: 'range', min: 128, max: 1024, step: 32, unit: 'px', reload: true },
       { key: 'blur', label: 'Blur', type: 'range', min: 0, max: 8, step: 1, unit: 'px' },
       { key: 'invert', label: 'Swap dark and light', type: 'checkbox' },
+      { key: 'mirror', label: 'Mirror image', type: 'checkbox', reload: true },
     ],
   },
   {
@@ -88,8 +96,7 @@ export const SCHEMA = [
     step: 'board',
     params: [
       { key: 'parts', label: 'Place components', type: 'checkbox' },
-      { key: 'icCount', label: 'Chips', type: 'range', min: 0, max: 16, step: 1 },
-      { key: 'passiveCount', label: 'Resistors & capacitors', type: 'range', min: 0, max: 80, step: 1 },
+      { key: 'partList', label: 'Parts', type: 'partlist', groups: PART_GROUPS, max: 99 },
       { key: 'partRings', label: 'Rings around each part', type: 'range', min: 0, max: 8, step: 1 },
       { key: 'fanout', label: 'Pin escape', type: 'select', options: [['vias', 'Stubs + vias'], ['stubs', 'Stubs only'], ['none', 'None']] },
       { key: 'escape', label: 'Escape length', type: 'range', min: 0.2, max: 3, step: 0.05, unit: 'mm' },
@@ -105,6 +112,7 @@ export const SCHEMA = [
       { key: 'viaRatio', label: 'Ends with via', type: 'range', min: 0, max: 1, step: 0.05 },
       { key: 'viaDiameter', label: 'Via pad', type: 'range', min: 0.4, max: 2, step: 0.05, unit: 'mm' },
       { key: 'viaDrill', label: 'Via drill', type: 'range', min: 0.2, max: 1.2, step: 0.05, unit: 'mm' },
+      { key: 'linkVias', label: 'Bottom traces connect to top vias', type: 'checkbox', visibleIf: (s) => s.layers === 2 },
     ],
   },
   {
@@ -150,6 +158,7 @@ export const DEFAULTS = {
   workRes: 512,
   blur: 1,
   invert: false,
+  mirror: false,
   tones: 2,
   t1: 0.35,
   style1: 'traces',
@@ -181,8 +190,13 @@ export const DEFAULTS = {
   gap: 0.6,
   minPiece: 1.5,
   parts: true,
-  icCount: 3,
-  passiveCount: 12,
+  partList: [
+    { footprint: 'QFN-32', count: 1 },
+    { footprint: 'SOIC-8', count: 1 },
+    { footprint: 'SOT-23', count: 1 },
+    { footprint: 'R0603', count: 6 },
+    { footprint: 'C0603', count: 6 },
+  ],
   partRings: 2,
   fanout: 'vias',
   escape: 0.6,
@@ -190,6 +204,7 @@ export const DEFAULTS = {
   viaRatio: 0.5,
   viaDiameter: 0.6,
   viaDrill: 0.3,
+  linkVias: true,
   outline: 'rect',
   margin: 5,
   cornerRadius: 2,

@@ -55,11 +55,12 @@ const quadSilk = (size) => {
 };
 
 export const FOOTPRINTS = {
-  R0603: { prefix: 'R', kind: 'resistor', pitch: Infinity, pads: twoPad(0.775, 0.8, 0.95), body: { w: 1.6, h: 0.8, height: 0.45 }, silk: [] },
-  C0603: { prefix: 'C', kind: 'capacitor', pitch: Infinity, pads: twoPad(0.775, 0.8, 0.95), body: { w: 1.6, h: 0.8, height: 0.8 }, silk: [] },
-  R0805: { prefix: 'R', kind: 'resistor', pitch: Infinity, pads: twoPad(0.95, 1.0, 1.35), body: { w: 2.0, h: 1.25, height: 0.5 }, silk: [] },
-  C0805: { prefix: 'C', kind: 'capacitor', pitch: Infinity, pads: twoPad(0.95, 1.0, 1.35), body: { w: 2.0, h: 1.25, height: 1.0 }, silk: [] },
+  R0603: { label: 'Resistor 0603', prefix: 'R', kind: 'resistor', pitch: Infinity, pads: twoPad(0.775, 0.8, 0.95), body: { w: 1.6, h: 0.8, height: 0.45 }, silk: [] },
+  C0603: { label: 'Capacitor 0603', prefix: 'C', kind: 'capacitor', pitch: Infinity, pads: twoPad(0.775, 0.8, 0.95), body: { w: 1.6, h: 0.8, height: 0.8 }, silk: [] },
+  R0805: { label: 'Resistor 0805', prefix: 'R', kind: 'resistor', pitch: Infinity, pads: twoPad(0.95, 1.0, 1.35), body: { w: 2.0, h: 1.25, height: 0.5 }, silk: [] },
+  C0805: { label: 'Capacitor 0805', prefix: 'C', kind: 'capacitor', pitch: Infinity, pads: twoPad(0.95, 1.0, 1.35), body: { w: 2.0, h: 1.25, height: 1.0 }, silk: [] },
   'SOT-23': {
+    label: 'SOT-23 transistor',
     prefix: 'Q',
     kind: 'gullwing',
     pitch: 1.9,
@@ -71,10 +72,11 @@ export const FOOTPRINTS = {
     body: { w: 2.9, h: 1.3, height: 1.0 },
     silk: [],
   },
-  'SOIC-8': { prefix: 'U', kind: 'gullwing', pitch: 1.27, pads: dual(4, 1.27, 2.7, 1.55, 0.6), body: { w: 3.9, h: 4.9, height: 1.5 }, silk: dualSilk(3.9, 4.9) },
-  'SOIC-14': { prefix: 'U', kind: 'gullwing', pitch: 1.27, pads: dual(7, 1.27, 2.7, 1.55, 0.6), body: { w: 3.9, h: 8.65, height: 1.5 }, silk: dualSilk(3.9, 8.65) },
-  'TQFP-32': { prefix: 'U', kind: 'gullwing', pitch: 0.8, pads: quad(8, 0.8, 4.2, 1.5, 0.55), body: { w: 7, h: 7, height: 1.2 }, silk: quadSilk(7) },
+  'SOIC-8': { label: 'SOIC-8', prefix: 'U', kind: 'gullwing', pitch: 1.27, pads: dual(4, 1.27, 2.7, 1.55, 0.6), body: { w: 3.9, h: 4.9, height: 1.5 }, silk: dualSilk(3.9, 4.9) },
+  'SOIC-14': { label: 'SOIC-14', prefix: 'U', kind: 'gullwing', pitch: 1.27, pads: dual(7, 1.27, 2.7, 1.55, 0.6), body: { w: 3.9, h: 8.65, height: 1.5 }, silk: dualSilk(3.9, 8.65) },
+  'TQFP-32': { label: 'TQFP-32 (0.8 mm pitch)', prefix: 'U', kind: 'gullwing', pitch: 0.8, pads: quad(8, 0.8, 4.2, 1.5, 0.55), body: { w: 7, h: 7, height: 1.2 }, silk: quadSilk(7) },
   'QFN-16': {
+    label: 'QFN-16 (3 × 3 mm)',
     prefix: 'U',
     kind: 'qfn',
     pitch: 0.5,
@@ -83,6 +85,7 @@ export const FOOTPRINTS = {
     silk: quadSilk(3),
   },
   'QFN-32': {
+    label: 'QFN-32 (5 × 5 mm)',
     prefix: 'U',
     kind: 'qfn',
     pitch: 0.5,
@@ -91,6 +94,7 @@ export const FOOTPRINTS = {
     silk: quadSilk(5),
   },
   'XTAL-3225': {
+    label: 'Crystal 3225',
     prefix: 'Y',
     kind: 'crystal',
     pitch: 1.6,
@@ -105,6 +109,7 @@ export const FOOTPRINTS = {
   },
 };
 
-// Relative weights used by automatic placement.
+// Relative weights of the random part mix that boards used before the part list (kept so
+// old projects convert to the list they produced; see legacyPartList).
 export const CHIP_MIX = [['SOIC-8', 3], ['QFN-32', 2], ['TQFP-32', 2], ['QFN-16', 2], ['SOIC-14', 1], ['SOT-23', 3], ['XTAL-3225', 1]];
 export const PASSIVE_MIX = [['R0603', 4], ['C0603', 4], ['R0805', 2], ['C0805', 2]];

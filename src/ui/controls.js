@@ -39,6 +39,7 @@ export function buildControls(rootFor, schema, state, onChange) {
 
   function commit(p, value) {
     state[p.key] = value;
+    if (p.type === 'partlist') syncers[p.key]();
     refresh();
     onChange(p);
   }
@@ -82,6 +83,7 @@ export function buildControls(rootFor, schema, state, onChange) {
       input.addEventListener('input', () => commit(p, input.value));
       return el('label', { class: 'row select' }, el('span', {}, p.label), input);
     }
+    if (p.type === 'partlist') return partList(p);
     if (p.type === 'note') return el('p', { class: 'note' }, p.text);
     if (p.type === 'button') {
       return el('button', { type: 'button', class: 'btn small', onclick: () => onChange(p) }, p.label);
@@ -104,6 +106,55 @@ export function buildControls(rootFor, schema, state, onChange) {
       return el('label', { class: 'row select' }, el('span', {}, p.label), el('span', { class: 'seed' }, input, dice));
     }
     throw new Error(`Unknown control type ${p.type}`);
+  }
+
+  // A list of { footprint, count } rows: a footprint menu, a count and a remove button
+  // per row, and "Add component". Every edit commits a new array (undo keeps old ones).
+  function partList(p) {
+    const rows = el('div', { class: 'part-rows' });
+    const total = el('span', { class: 'part-total' });
+    const update = (list) => commit(p, list);
+    const render = () => {
+      const list = state[p.key];
+      rows.replaceChildren(
+        ...list.map((row, i) => {
+          const select = el(
+            'select',
+            { 'aria-label': 'Part', onchange: () => update(state[p.key].map((r, j) => (j === i ? { ...r, footprint: select.value } : r))) },
+            ...p.groups.map(([group, options]) => el('optgroup', { label: group }, ...options.map(([v, l]) => el('option', { value: v }, l)))),
+          );
+          select.value = row.footprint;
+          const count = el('input', {
+            type: 'number',
+            min: 0,
+            max: p.max,
+            step: 1,
+            value: row.count,
+            'aria-label': 'How many',
+            oninput: () => {
+              const n = Math.max(0, Math.min(p.max, Math.floor(Number(count.value) || 0)));
+              update(state[p.key].map((r, j) => (j === i ? { ...r, count: n } : r)));
+            },
+          });
+          const remove = el('button', { type: 'button', class: 'btn small icon-only', title: 'Remove', 'aria-label': 'Remove', onclick: () => update(state[p.key].filter((_, j) => j !== i)) }, '×');
+          return el('div', { class: 'part-row' }, select, count, remove);
+        }),
+      );
+      const n = list.reduce((s, r) => s + r.count, 0);
+      total.textContent = `${n} part${n === 1 ? '' : 's'}`;
+    };
+    const add = el('button', { type: 'button', class: 'btn small', onclick: () => update([...state[p.key], { footprint: 'R0603', count: 1 }]) }, '+ Add component');
+    // Typing a count keeps the field: only re-render when rows were added or removed.
+    syncers[p.key] = () => {
+      const focused = rows.contains(document.activeElement) && document.activeElement.type === 'number';
+      if (!focused || rows.children.length !== state[p.key].length) render();
+      else {
+        const n = state[p.key].reduce((s, r) => s + r.count, 0);
+        total.textContent = `${n} part${n === 1 ? '' : 's'}`;
+      }
+    };
+    render();
+    return el('div', { class: 'row parts' }, el('span', { class: 'row-head' }, el('span', {}, p.label), total), rows, add);
   }
 
   return {

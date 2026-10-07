@@ -3,6 +3,7 @@
 // cut out of the shape before the contour rings are built, so traces flow around parts.
 import { FOOTPRINTS, CHIP_MIX, PASSIVE_MIX } from '../board/footprints.js';
 import { bbox } from '../geom/polyline.js';
+import { mulberry32 } from '../util/rng.js';
 
 const ROTATIONS = [0, 90, 180, 270];
 
@@ -133,14 +134,41 @@ function pick(mix, rng) {
   return mix[mix.length - 1][0];
 }
 
+const isPassive = (name) => ['resistor', 'capacitor'].includes(FOOTPRINTS[name].kind);
+
+// The parts on the board: `p.partList` = [{ footprint, count }], expanded in list order
+// with chips before passives (big parts get room first).
+function partPlan(p) {
+  const plan = (p.partList ?? []).flatMap(({ footprint, count }) => (FOOTPRINTS[footprint] ? Array(Math.max(0, count | 0)).fill(footprint) : []));
+  return [...plan.filter((n) => !isPassive(n)), ...plan.filter(isPassive)];
+}
+
+// Boards made before the part list picked `icCount` chips and `passiveCount` passives at
+// random. This returns the list those picks made (same rng, same order), so an old
+// project converts to the board it had.
+export function legacyPartList(p) {
+  const rng = mulberry32((p.seed * 2654435761) ^ 0x5bd1e995); // the placement rng
+  const names = [];
+  for (let i = 0; i < (p.icCount ?? 3); i++) names.push(pick(CHIP_MIX, rng));
+  for (let i = 0; i < (p.passiveCount ?? 12); i++) names.push(pick(PASSIVE_MIX, rng));
+  const list = [];
+  for (const footprint of names) {
+    const last = list[list.length - 1];
+    if (last?.footprint === footprint) last.count++;
+    else list.push({ footprint, count: 1 });
+  }
+  return list;
+}
+
 // Places parts at random spots where they (plus `partRings` rings of room) fit inside
 // the shape without touching each other. `placement` holds positions the user dragged,
 // keyed by reference, which override the automatic spot. Automatic placement runs the
 // same way either way, so moving one part never makes the others jump.
 export function placeComponents(shapePolys, p, rng, placement = {}) {
-  const plan = [];
-  for (let i = 0; i < p.icCount; i++) plan.push(pick(CHIP_MIX, rng));
-  for (let i = 0; i < p.passiveCount; i++) plan.push(pick(PASSIVE_MIX, rng));
+  const plan = partPlan(p);
+  // One draw per part, as the old random mix made: boards from before the part list keep
+  // their layout (see legacyPartList).
+  for (let i = 0; i < plan.length; i++) rng();
 
   const pitch = p.traceWidth + p.clearance;
   const room = p.partRings * pitch;

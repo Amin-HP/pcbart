@@ -5,8 +5,8 @@ manufacturing. The owner's long-term plan:
 
 1. **Art board** (done): image(s) → traces, vias, mask, silkscreen, parts → Gerbers, with art
    on one side or on both sides (one image per side).
-2. **KiCad export** (next): write `.kicad_pcb` so the board can be edited and checked with
-   KiCad's DRC.
+2. **KiCad export** (done, not yet opened in a real KiCad): `.kicad_pcb` + `.kicad_pro` +
+   `.kicad_dru`, so the board can be edited and checked with KiCad's DRC.
 3. **Functional art**: a schematic (e.g. LEDs + MCU) whose real nets are placed and routed
    in the artwork's visual style.
 
@@ -19,7 +19,7 @@ gold traces wrapping around chips, an icon with a via-ringed halo and maze-like 
 npm install
 npm run dev      # Vite dev server, http://localhost:5173
 npm run build    # production build (Three.js is a separate lazy chunk)
-npm run check    # headless clearance regression check (~5 s) — run after any generator change
+npm run check    # headless DRC-style regression check (~5 s) — run after any generator change
 ```
 
 Optional Gerber validation (independent parser): see the header of
@@ -46,10 +46,12 @@ image ─► src/image      grayscale, blur, tone thresholds (k-means), marching
                          tone regions (darkest first) → octilinear shapes (geom/octilinear)
                          → outline choice + clipping → parts (top only, components.js)
                          → per-tone texture (textureSide) → clearance repair
-      ─► board model    plain object in mm, see src/board/model.md
+      ─► board model    plain object in mm, see src/board/model.md; nets.js names every
+                         piece of copper's net last
       ─► src/render     svg2d.js (2D, realistic + KiCad-style layers), parts.js (part
                          drawings), viewer2d.js (pan/zoom/drag), viewer3d.js (Three.js)
-      ─► src/export     gerber.js (RS-274X X2 + Excellon), zip.js, download.js
+      ─► src/export     gerber.js (RS-274X X2 + Excellon), kicad.js (KiCad 8 project),
+                         zip.js, download.js
 ```
 
 The generator never draws; renderers and exporters only read the board model. New output
@@ -63,12 +65,49 @@ Key files:
 | `src/gen/generate.js` | pipeline; `tonesOf`, the per-tone `switch (tone.style)`, mask openings |
 | `src/gen/contourFill.js` | contour rings (`contourRings`) and cutting them into traces + vias (`cutRings`) |
 | `src/gen/textures.js` | hatch, copper grid, halftone, silk contours, via rings/field, maze |
-| `src/gen/components.js` | placement, pin escape (fan-out), keep-out boxes |
+| `src/gen/components.js` | placement from the part list, pin escape (fan-out), keep-out boxes, `legacyPartList` |
 | `src/gen/repair.js` | final clearance repair pass |
 | `src/gen/copperIndex.js` | spatial index of one side's copper, used to place the other side's vias |
+| `src/board/nets.js` | gives every track, via, pad and zone a net (touching copper shares one); splits zones into islands |
+| `src/export/kicad.js` | `.kicad_pcb` (footprints, tracks, vias, zones, mask openings, silk, outline), `.kicad_pro` (net class, rules, DRC severities), `.kicad_dru` (fine-pitch rules) |
 | `src/board/footprints.js` | footprint library (IPC-ish land patterns) |
 | `src/board/strokeFont.js` | single-stroke font; silkscreen text everywhere (Gerber has no fonts) |
 | `src/main.js` | UI wiring: steps, 1/2 layers and side panels, project save/open, exports, 2D/3D tabs, board side switch |
+
+### UI look and layout
+
+- Colours are CSS variables at the top of `src/style.css`: dark neutral greys with no hue
+  and a near-white accent (the owner's choice, after graphite + orange felt too much like
+  Claude's own style and navy + cyan wasn't neutral enough). Keep the UI colourless; the
+  board itself and warnings are the only colour. Don't hard-code
+  UI colours elsewhere; the 3D scene background and the tone map's `BACKGROUND` in main.js
+  mirror the stage colour. Board colours (mask, copper, tone-map swatches) are separate and stay
+  true to the real board.
+- The header and board toolbar must stay one row down to 1024 px wide: Export is a menu
+  (`.menu` with `.menu-toggle` + `.menu-panel`, closed by outside click/Escape), the layer
+  chips fold into a "Show" menu and Undo/Redo drop their labels below 1280 px
+  (`@media (max-width: 1279px)` at the end of style.css).
+- The 2D viewer re-fits on resize while the view is fitted; after a pan or zoom it keeps
+  the view's centre instead.
+
+### When the board regenerates, and undo
+
+Generation runs on the main thread and can take seconds on big images, so setting changes
+(sliders, checkboxes, selects, layer count, *Auto thresholds*) don't regenerate. The board
+is out of date when `settingsKey()` (every setting except mask colour/finish, the moved
+parts and the loaded images' ids) differs from `generatedKey`. Then the image page's main
+button turns from *Continue to board →* into **Update**, the board page's **Update** lights
+up, and the status says so. Both buttons are `.stage-action`: pinned to the same corner of
+the stage (bottom right, same size), so the button stays put when the step changes. Update or Ctrl/⌘+Enter calls `regenerate()`,
+which paints "Updating…" first and runs on the next frame. Resolution and mirror changes
+mark the side `stale`; it is re-rasterised on Update. Loading an image/sample/project,
+dragging or rotating a part and *Reset moved parts* regenerate at once.
+
+Undo/redo (header buttons, Ctrl/⌘+Z, Ctrl/⌘+Shift+Z or Ctrl+Y) restores snapshots of all
+settings, images and moved parts. Every change calls `recordChange()`; changes less than
+0.6 s apart (one slider drag) are one step. Undo doesn't regenerate: undoing back to the
+shown board's settings simply clears the pending state. Opening a project clears the
+history. Text and number fields keep the browser's own typing undo.
 
 ### One or two layers
 
@@ -78,10 +117,14 @@ and its own copy of the image/tone/texture settings (`SIDE_KEYS`); everything el
 
 - The bottom image is **mirrored when rasterised** (`rasterize(..., { flipX })`), so all
   geometry stays in top-view coordinates (like KiCad) and the art reads correctly from below.
+  Each side's `mirror` setting ("Mirror image") flips its image once more, also at
+  rasterising (`rasterizeSide` in main.js), so the tone map, board and source overlay follow.
   The bottom image is centred on the top image.
 - The outline is `rect`, `contour` (top shape), `contour-bottom` or `contour-union`; the other
   side's art is clipped to a followed shape so nothing hangs off the board.
-- Components are top-only for now.
+- Components are top-only for now. Which parts go on the board is the user's part list
+  (`partList: [{ footprint, count }]`, edited by the `partlist` control in controls.js);
+  placement spots are still random (seeded) and parts can be dragged.
 - Renderers draw one side at a time (`renderSVG(..., { side, mirror })`); Gerber writes
   F_/B_ copper, mask and silkscreen; 3D paints both faces.
 
@@ -111,14 +154,35 @@ version produced shorts:
 - Art vias must sit fully inside their tone's copper area (`viaOk`).
 - `repair.js` runs last and cuts back any art trace still too close to other copper. It only
   removes copper and never touches `fixed` tracks (component fan-out, grid, maze).
-- Tracks that are meant to touch share a `net` (grid lines, maze branches); everything with
-  the same net may touch. KiCad export must keep these nets.
+- Every piece of copper has a `net` (`board/nets.js`, run last in `generate`): copper that
+  touches shares one, everything else gets its own. Same net may touch, different nets must
+  keep `clearance` — the KiCad rule. The generator marks copper meant to touch (grid lines,
+  maze branches) with a shared `net`; nets.js then splits it into the pieces that really
+  connect. `npm run check` verifies that each net is one connected piece.
+- One tone's copper can split into pieces (a neck pinched off by a part keep-out, by the
+  other side's vias, or by a shrink). Pieces are different nets, so pours and grids go
+  through `separatePieces` (`geom/clip.js`), which trims smaller pieces back to the
+  clearance from bigger ones. Thermal vias under a QFN pad used to leave a pour diamond
+  0.11 mm from the rest.
 - Pads inside one footprint may be closer than `clearance` (0.5 mm QFN), as on real boards.
+- Maze links are tested at ten points along their length, not just the midpoint: a link
+  could cut across the keep-out notch of a via on the other side (maze tracks are `fixed`,
+  so repair never trims them).
 - **Vias go through the board.** The top is generated first (incl. repair); then bottom copper
   regions get discs of `via radius + clearance` cut out around every top via, and a bottom via
   is only placed where `CopperIndex.fits` says the top has no copper within clearance. Every
   via-producing texture takes a `viaOk` veto for this. Bottom repair treats top vias as
   obstacles (with their `art` flag stripped so they are never dropped).
+- **Linked vias** (`linkVias`, on by default): top vias that a top art trace or maze branch
+  ends at (not part pin escapes — marked `part` — and not via rings/fields) are `anchors`
+  for the bottom's trace tones. Their discs are only cut out where no bottom ring passes
+  within a pad radius (`anchorsNearRings`, a first ring pass without them); `cutRings` then
+  ends the nearest ring at the via with a stub under the pad, and cuts every other ring
+  around it as for its own vias. A linked via joins a top and a bottom trace into one net;
+  if its bottom trace is exposed it gets a B.Mask opening too (`exposedB`).
+- `repairClearance` repeats its pass until nothing is cut: a trace may run near the via it
+  ends at, and cutting it elsewhere can drop that end and leave a piece just short of the
+  via (this happened with linked vias).
 
 Run `npm run check` after touching anything in `src/gen` or `src/geom`.
 
@@ -147,11 +211,33 @@ There are no UI tests. What has worked:
 - Project reproducibility: the board is generated from exactly the PNG a project stores
   (decoded the same way). Generating from a canvas while saving a PNG gave different boards.
 
+## KiCad export
+
+`kicadFiles(board, name)` → `{ name.kicad_pcb, name.kicad_pro, name.kicad_dru }` (file
+format 20240108 = KiCad 8). Choices that matter:
+
+- The board sits 10 mm from the page corner; that point is also the aux (plot) origin.
+- KiCad footprint angles turn counter-clockwise on screen, the model's clockwise:
+  `angle = (360 - rotation) % 360`. Pads are written in footprint-local coordinates from
+  `FOOTPRINTS`; `npm run check` places them back the way KiCad does and compares.
+- Zones are written unfilled (KiCad fills on DRC, or press B), with islands kept.
+- Mask openings become graphics on F.Mask/B.Mask; holed polygons are cut into hole-free
+  pieces (`splitHoles`). Pads open their own mask (`pad_to_mask_clearance`).
+- Text uses KiCad's font (editable), so it looks slightly different from the Gerber's
+  stroke font. Reference labels are the footprints' Reference fields.
+- `.kicad_pro` ignores `track_dangling`, `via_dangling` (art ends in the open on purpose),
+  `isolated_copper` (art zones have no pads) and footprint-library warnings.
+- `.kicad_dru` has one rule per part whose pads/stubs are closer than the clearance,
+  allowing exactly the gap it has inside its courtyard.
+
 ## Project files
 
 `*.pcbart.json` version 2: `{ app: 'pcb-art', version: 2, name, params, sides: { top, bottom },
 placement, view }` where each side is `{ name, params, image }` (or null) and `image` is a PNG
-data URL (≤ 2048 px). Version 1 files (one `image`, side settings inside `params`) still open. Opening ignores unknown params and fills missing
+data URL (≤ 2048 px). Version 1 files (one `image`, side settings inside `params`) still open.
+Projects from before the part list have `icCount`/`passiveCount` instead of `partList`;
+opening converts them with `legacyPartList`, which replays the old random picks, and
+`placeComponents` still draws one rng value per part, so those boards keep their layout. Opening ignores unknown params and fills missing
 ones from `DEFAULTS`, so old projects keep opening as parameters are added.
 
 ## Working with the owner
@@ -169,7 +255,10 @@ ones from `DEFAULTS`, so old projects keep opening as parameters are added.
 - [x] Tone layers with per-tone textures, 3D view, components on/off
 - [x] Maze / via-ring / via-field textures, two-step UI, save/open project, Gerber export
 - [x] Two layers: an image per side, through-via rules, outline from top/bottom/union shape
-- [ ] KiCad `.kicad_pcb` export (tracks with nets, vias, footprints, zones, silk, outline)
+- [x] KiCad export (tracks with nets, vias, footprints, zones, mask openings, silk, outline,
+      net class + DRC severities in `.kicad_pro`, fine-pitch rules in `.kicad_dru`)
+- [ ] Open a KiCad export in real KiCad 8/9 and run its DRC (`kicad-cli pcb drc`); KiCad
+      isn't installed on the owner's Mac yet
 - [ ] Upload a real Gerber ZIP to JLCPCB/PCBWay and check their viewer; order a test board
 - [ ] Better routes/traces and shapes (the owner's next focus)
 - [ ] Components on the bottom side

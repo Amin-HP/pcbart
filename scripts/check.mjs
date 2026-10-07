@@ -1,11 +1,15 @@
 // Headless regression check: generates one- and two-layer boards from synthetic images
-// across board sizes, tone textures and outline modes, and verifies that unconnected
-// copper keeps the clearance on each layer (a small DRC) and that everything stays inside
-// the board outline. Exits with code 1 if any board has a violation.
+// across board sizes, tone textures and outline modes, and verifies (a small DRC):
+//  - copper on different nets keeps the clearance on each layer,
+//  - every piece of copper has a net, and each net is one connected piece,
+//  - everything stays inside the board outline,
+//  - the KiCad export parses and matches the board model.
+// Exits with code 1 if any board has a violation.
 //
 //   npm run check
 import { generate } from '../src/gen/generate.js';
 import { DEFAULTS, SIDE_KEYS } from '../src/params.js';
+import { kicadFiles } from '../src/export/kicad.js';
 
 // ---- synthetic images ------------------------------------------------------
 
@@ -64,10 +68,15 @@ function source(level) {
 
 const threeTones = (style1, style2, style3) => ({ tones: 3, t1: 0.3, t2: 0.65, t3: 0.88, style1, style2, style3 });
 const twoTones = (style1, style2) => ({ tones: 2, t1: 0.3, t2: 0.65, style1, style2 });
+const MANY_PARTS = [
+  { footprint: 'QFN-32', count: 2 }, { footprint: 'TQFP-32', count: 1 }, { footprint: 'QFN-16', count: 2 },
+  { footprint: 'SOIC-8', count: 2 }, { footprint: 'SOT-23', count: 2 }, { footprint: 'XTAL-3225', count: 1 },
+  { footprint: 'R0603', count: 12 }, { footprint: 'C0603', count: 10 }, { footprint: 'R0805', count: 4 }, { footprint: 'C0805', count: 4 },
+];
 // `bottom` makes a two-layer board: its own image and side settings.
 const CASES = [
   { image: 'cat', params: {} },
-  { image: 'cat', params: { icCount: 8, passiveCount: 30, seed: 3 } },
+  { image: 'cat', params: { partList: MANY_PARTS, seed: 3 } },
   { image: 'cat', params: { parts: false } },
   { image: 'tones', params: threeTones('traces', 'traces-masked', 'silk-hatch') },
   { image: 'tones', params: threeTones('pour', 'traces', 'silk-dots') },
@@ -99,43 +108,30 @@ function segSeg(a, b, c, d) {
 }
 
 // Copper items on one layer ('F' or 'B') as capsules (segment + radius): track segments,
-// vias (they exist on both layers), zone edges. Pads are boxes. Returns the violations.
-function checkClearance(board, clearance, side) {
+// vias (they exist on both layers), zone edges. Pads are boxes.
+function copperItems(board, side) {
   const onLayer = (o) => (o.layer ?? 'F.Cu')[0] === side;
-  const layerTracks = board.tracks.filter(onLayer);
-  const layerPads = board.pads.filter(onLayer);
-  const eps = 2e-3; // integer rounding in Clipper (1 µm) on both sides
   const items = [];
-  layerTracks.forEach((t, ti) => {
+  board.tracks.forEach((t, ti) => {
+    if (!onLayer(t)) return;
     const n = t.pts.length;
     for (let i = 0; i < (t.closed ? n : n - 1); i++) {
       items.push({ a: t.pts[i], b: t.pts[(i + 1) % n], r: t.width / 2, id: `t${ti}`, net: t.net, kind: 'track' });
     }
   });
-  board.vias.forEach((v, vi) => items.push({ a: [v.x, v.y], b: [v.x, v.y], r: v.diameter / 2, id: `v${vi}`, kind: 'via' }));
-  (board.zones ?? []).filter(onLayer).forEach((z, zi) =>
-    z.polys.forEach((poly) => poly.forEach((a, i) => items.push({ a, b: poly[(i + 1) % poly.length], r: 0, id: `z${zi}`, kind: 'zone' }))),
-  );
-
-  // A track is connected to a via it ends at, or a pad its end lies in.
-  const connected = new Set();
-  layerTracks.forEach((t, ti) => {
-    if (t.closed) return;
-    for (const e of [t.pts[0], t.pts[t.pts.length - 1]]) {
-      board.vias.forEach((v, vi) => {
-        if (Math.hypot(e[0] - v.x, e[1] - v.y) < 1e-6) connected.add(`t${ti}|v${vi}`);
-      });
-      layerPads.forEach((pd, pi) => {
-        if (Math.abs(e[0] - pd.x) <= pd.w / 2 && Math.abs(e[1] - pd.y) <= pd.h / 2) connected.add(`t${ti}|p${pi}`);
-      });
-    }
+  board.vias.forEach((v, vi) => items.push({ a: [v.x, v.y], b: [v.x, v.y], r: v.diameter / 2, id: `v${vi}`, net: v.net, kind: 'via' }));
+  board.zones.forEach((z, zi) => {
+    if (!onLayer(z)) return;
+    z.polys.forEach((poly) => poly.forEach((a, i) => items.push({ a, b: poly[(i + 1) % poly.length], r: 0, id: `z${zi}`, net: z.net, kind: 'zone' })));
   });
-  const isConnected = (x, y) => connected.has(`${x}|${y}`) || connected.has(`${y}|${x}`);
+  const pads = board.pads.map((pd, pi) => ({ ...pd, id: `p${pi}` })).filter(onLayer);
+  return { items, pads };
+}
 
-  // Spatial grid so only nearby pairs are measured.
+// Calls visit(A, B, gap) for every pair of items whose copper comes within `reach`.
+function nearPairs(items, reach, visit) {
   const cell = 2;
   const grid = new Map();
-  const reach = clearance + 1.5;
   const box = (it) => [Math.min(it.a[0], it.b[0]) - it.r, Math.min(it.a[1], it.b[1]) - it.r, Math.max(it.a[0], it.b[0]) + it.r, Math.max(it.a[1], it.b[1]) + it.r];
   const cellsOf = ([x0, y0, x1, y1], pad) => {
     const keys = [];
@@ -150,8 +146,6 @@ function checkClearance(board, clearance, side) {
       grid.get(key).push(k);
     }
   });
-
-  const violations = [];
   items.forEach((A, k) => {
     const seen = new Set();
     for (const key of cellsOf(box(A), reach)) {
@@ -159,29 +153,155 @@ function checkClearance(board, clearance, side) {
         if (m <= k || seen.has(m)) continue;
         seen.add(m);
         const B = items[m];
-        if (A.id === B.id || isConnected(A.id, B.id) || (A.net && A.net === B.net)) continue;
-        const gap = segSeg(A.a, A.b, B.a, B.b) - A.r - B.r;
-        if (gap < clearance - eps) violations.push(`${side} ${A.kind}/${B.kind} gap ${gap.toFixed(3)} at ${A.a.map((v) => v.toFixed(2))}`);
+        if (A.id !== B.id) visit(A, B, segSeg(A.a, A.b, B.a, B.b) - A.r - B.r);
       }
     }
   });
+}
 
-  // Pads against everything outside their own footprint (fine-pitch parts are tighter
-  // than the art clearance by design, as on real boards).
-  layerPads.forEach((pd, pi) => {
+const padDist = (pd, it) => {
+  let d = Infinity;
+  for (let s = 0; s <= 20; s++) {
+    const t = s / 20, x = it.a[0] + (it.b[0] - it.a[0]) * t, y = it.a[1] + (it.b[1] - it.a[1]) * t;
+    d = Math.min(d, Math.hypot(Math.max(Math.abs(x - pd.x) - pd.w / 2, 0), Math.max(Math.abs(y - pd.y) - pd.h / 2, 0)));
+  }
+  return d - it.r;
+};
+
+const eps = 2e-3; // integer rounding in Clipper (1 µm) on both sides
+
+// Copper on different nets keeps the clearance (same net may touch). Pads are checked
+// against everything outside their own footprint (fine-pitch parts are tighter than the
+// art clearance by design, as on real boards).
+function checkClearance(board, clearance, side) {
+  const { items, pads } = copperItems(board, side);
+  const violations = [];
+  nearPairs(items, clearance + 1.5, (A, B, gap) => {
+    if (A.net === B.net) return;
+    if (gap < clearance - eps) violations.push(`${side} ${A.kind}/${B.kind} gap ${gap.toFixed(3)} at ${A.a.map((v) => v.toFixed(2))}`);
+  });
+  for (const pd of pads) {
     const hole = board.components.find((c) => c.ref === pd.ref).hole;
     const inOwn = (q) => q[0] >= hole[0] && q[0] <= hole[2] && q[1] >= hole[1] && q[1] <= hole[3];
     for (const it of items) {
-      if (isConnected(it.id, `p${pi}`) || (inOwn(it.a) && inOwn(it.b))) continue;
-      let d = Infinity;
-      for (let s = 0; s <= 20; s++) {
-        const t = s / 20, x = it.a[0] + (it.b[0] - it.a[0]) * t, y = it.a[1] + (it.b[1] - it.a[1]) * t;
-        d = Math.min(d, Math.hypot(Math.max(Math.abs(x - pd.x) - pd.w / 2, 0), Math.max(Math.abs(y - pd.y) - pd.h / 2, 0)));
-      }
-      if (d - it.r < clearance - eps) violations.push(`pad ${pd.ref}.${pd.num}/${it.kind} gap ${(d - it.r).toFixed(3)}`);
+      if (it.net === pd.net || (inOwn(it.a) && inOwn(it.b))) continue;
+      const d = padDist(pd, it);
+      if (d < clearance - eps) violations.push(`pad ${pd.ref}.${pd.num}/${it.kind} gap ${d.toFixed(3)}`);
     }
-  });
+  }
   return violations;
+}
+
+// Every track, via, pad and zone has a net, and the copper of each net is one connected
+// piece (what KiCad reports as unconnected items otherwise). Vias join the two layers.
+function checkNets(board) {
+  const bad = [];
+  const all = [...board.tracks, ...board.vias, ...board.pads, ...board.zones];
+  if (all.some((o) => !o.net)) bad.push(`${all.filter((o) => !o.net).length} copper items without a net`);
+  const parent = new Map();
+  const find = (x) => {
+    if (!parent.has(x)) parent.set(x, x);
+    while (parent.get(x) !== x) x = parent.get(x);
+    return x;
+  };
+  const join = (a, b) => parent.set(find(a), find(b));
+  const netOf = new Map();
+  for (const side of board.layers === 2 ? ['F', 'B'] : ['F', 'B']) {
+    const { items, pads } = copperItems(board, side);
+    for (const it of items) netOf.set(it.id, it.net);
+    for (const pd of pads) netOf.set(pd.id, pd.net);
+    nearPairs(items, 0.01, (A, B, gap) => A.net === B.net && gap <= eps && join(A.id, B.id));
+    for (const pd of pads) for (const it of items) if (it.net === pd.net && padDist(pd, it) <= eps) join(it.id, pd.id);
+  }
+  const pieces = new Map();
+  for (const [id, net] of netOf) {
+    if (!pieces.has(net)) pieces.set(net, new Set());
+    pieces.get(net).add(find(id));
+  }
+  for (const [net, roots] of pieces) if (roots.size > 1) bad.push(`net ${net} is ${roots.size} separate pieces`);
+  if (new Set(board.nets).size !== board.nets.length) bad.push('duplicate net names');
+  return bad;
+}
+
+// ---- KiCad export ------------------------------------------------------------------
+
+function parseSexpr(text) {
+  const stack = [[]];
+  const re = /\s*(?:(\()|(\))|"((?:[^"\\]|\\.)*)"|([^\s()"]+))/gy;
+  let m;
+  while (re.lastIndex < text.length && (m = re.exec(text))) {
+    if (m[1]) stack.push([]);
+    else if (m[2]) {
+      const list = stack.pop();
+      if (!stack.length) throw new Error('unbalanced )');
+      stack[stack.length - 1].push(list);
+    } else if (m[3] !== undefined) stack[stack.length - 1].push({ s: m[3].replace(/\\(.)/g, '$1') });
+    else if (m[4] !== undefined) stack[stack.length - 1].push(m[4]);
+    if (!text.slice(re.lastIndex).trim()) break;
+  }
+  if (stack.length !== 1) throw new Error('unbalanced (');
+  return stack[0];
+}
+
+const child = (node, tag) => node.find((c) => Array.isArray(c) && c[0] === tag);
+const children = (node, tag) => node.filter((c) => Array.isArray(c) && c[0] === tag);
+
+// The KiCad files parse, nets are declared once and every copper item refers to one,
+// the counts match the model, and footprint pads land on the model's pads when placed
+// the way KiCad does (angle counter-clockwise on screen, Y down).
+function checkKicad(board) {
+  const bad = [];
+  const files = kicadFiles(board, 'check');
+  let root;
+  try {
+    [root] = parseSexpr(files['check.kicad_pcb']);
+    parseSexpr(files['check.kicad_dru']);
+    JSON.parse(files['check.kicad_pro']);
+  } catch (err) {
+    return [`KiCad files don't parse: ${err.message}`];
+  }
+  if (root[0] !== 'kicad_pcb') bad.push('not a kicad_pcb');
+  const nets = new Map(children(root, 'net').map((n) => [+n[1], n[2].s]));
+  if (nets.size !== board.nets.length + 1) bad.push(`${nets.size - 1} nets declared, model has ${board.nets.length}`);
+  const netOk = (node) => {
+    const n = child(node, 'net');
+    return n && +n[1] > 0 && nets.has(+n[1]);
+  };
+  const segs = children(root, 'segment'), vias = children(root, 'via'), zones = children(root, 'zone'), fps = children(root, 'footprint');
+  const expectSegs = board.tracks.reduce((s, t) => {
+    let k = 0;
+    for (let i = 0; i < (t.closed ? t.pts.length : t.pts.length - 1); i++) {
+      const a = t.pts[i], b = t.pts[(i + 1) % t.pts.length];
+      if (Math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-6) k++;
+    }
+    return s + k;
+  }, 0);
+  if (segs.length !== expectSegs) bad.push(`${segs.length} segments, expected ${expectSegs}`);
+  if (vias.length !== board.vias.length) bad.push(`${vias.length} vias, expected ${board.vias.length}`);
+  if (zones.length !== board.zones.length) bad.push(`${zones.length} zones, expected ${board.zones.length}`);
+  if (fps.length !== board.components.length) bad.push(`${fps.length} footprints, expected ${board.components.length}`);
+  const noNet = [...segs, ...vias, ...zones].filter((n) => !netOk(n)).length;
+  if (noNet) bad.push(`${noNet} copper items with a missing or unknown net`);
+
+  const ORIGIN = 10;
+  const modelPads = new Map(board.pads.map((pd) => [`${pd.ref}/${pd.num}`, pd]));
+  for (const fp of fps) {
+    const at = child(fp, 'at');
+    const [fx, fy, A] = [+at[1] - ORIGIN, +at[2] - ORIGIN, +(at[3] ?? 0)];
+    const ref = children(fp, 'property').find((p) => p[1].s === 'Reference')[2].s;
+    const rad = (A * Math.PI) / 180;
+    for (const pad of children(fp, 'pad')) {
+      if (!netOk(pad)) bad.push(`${ref} pad ${pad[1].s} has no net`);
+      const pat = child(pad, 'at');
+      const [lx, ly] = [+pat[1], +pat[2]];
+      const x = fx + lx * Math.cos(rad) + ly * Math.sin(rad);
+      const y = fy - lx * Math.sin(rad) + ly * Math.cos(rad);
+      const pd = modelPads.get(`${ref}/${pad[1].s}`);
+      if (!pd || Math.hypot(x - pd.x, y - pd.y) > 1e-4) bad.push(`${ref} pad ${pad[1].s} lands at ${x.toFixed(3)},${y.toFixed(3)}, model has ${pd?.x.toFixed(3)},${pd?.y.toFixed(3)}`);
+      else if (nets.get(+child(pad, 'net')[1]) !== pd.net) bad.push(`${ref} pad ${pad[1].s} net differs from the model`);
+    }
+  }
+  return bad;
 }
 
 // Copper and silkscreen must stay on the board: every track point, via and zone vertex
@@ -224,18 +344,24 @@ for (const size of SIZES) {
     const bad = [
       ...checkClearance(board, p.clearance, 'F'),
       ...(board.layers === 2 ? checkClearance(board, p.clearance, 'B') : []),
+      ...checkNets(board),
       ...checkOutline(board),
+      ...checkKicad(board),
     ];
     const styleOf = (q) => (q.tones >= 3 ? [q.style1, q.style2, q.style3] : q.tones === 2 ? [q.style1, q.style2] : [q.style1]).join('+');
     const styles = c.bottom ? `top ${styleOf(p)} / bottom ${styleOf(sides.bottom)}` : p.tones >= 3 ? styleOf(p) : `${c.image} defaults`;
-    const extra = Object.keys(c.params).filter((k) => !/^(tones|t\d|style\d|layers)$/.test(k)).map((k) => `${k}=${c.params[k]}`).join(' ');
+    const extra = Object.keys(c.params)
+      .filter((k) => !/^(tones|t\d|style\d|layers)$/.test(k))
+      .map((k) => (k === 'partList' ? `parts=${c.params[k].reduce((n, r) => n + r.count, 0)}` : `${k}=${c.params[k]}`))
+      .join(' ');
     console.log(
       `${bad.length ? 'FAIL' : 'ok  '} ${String(size).padStart(3)} mm  ${board.layers}L ${(styles + ' ' + extra).padEnd(62)} ` +
         `${String(board.tracks.length).padStart(4)} tracks ${String(board.vias.length).padStart(5)} vias ${String(board.components.length).padStart(3)} parts  ${ms.toFixed(0)} ms` +
+        (board.layers === 2 ? `  ${board.stats.linkedVias} linked` : '') +
         (bad.length ? `\n      ${bad.length} violations, e.g. ${bad.slice(0, 3).join('; ')}` : ''),
     );
     if (bad.length) failed++;
   }
 }
-console.log(failed ? `\n${failed} board(s) with violations` : '\nAll boards keep clearance and stay inside their outline.');
+console.log(failed ? `\n${failed} board(s) with violations` : '\nAll boards keep clearance, have connected nets, stay inside their outline and export to KiCad.');
 process.exit(failed ? 1 : 0);

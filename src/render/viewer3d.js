@@ -27,7 +27,7 @@ export class Viewer3D {
     el.append(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#0b0c0e');
+    this.scene.background = new THREE.Color('#070707'); // --stage in style.css
     this.scene.environment = new THREE.PMREMGenerator(this.renderer).fromScene(new RoomEnvironment(), 0.04).texture;
     this.scene.environmentIntensity = 0.55;
 

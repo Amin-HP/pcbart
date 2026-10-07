@@ -2,6 +2,8 @@
 // The view is { x, y, k }: top-left corner in mm and mm-per-screen-pixel.
 // Elements with class "comp" and a data-ref can be dragged (onPartMove) and
 // double-clicked (onPartRotate); everywhere else drags pan and double-click fits.
+// When the window resizes, a fitted view fits again; a panned or zoomed one keeps its
+// centre.
 
 export class Viewer2D {
   constructor(el, { onPartMove, onPartRotate } = {}) {
@@ -23,7 +25,9 @@ export class Viewer2D {
       if (part && this.onPartRotate) this.onPartRotate(part.dataset.ref);
       else this.fit();
     });
-    new ResizeObserver(() => this.apply()).observe(el);
+    this.fitted = false;
+    this.size = [el.clientWidth, el.clientHeight];
+    new ResizeObserver(() => this.onResize()).observe(el);
   }
 
   show(svgMarkup, board, refit) {
@@ -41,6 +45,18 @@ export class Viewer2D {
     const pad = 0.06 * Math.max(W, H);
     const k = Math.max((W + 2 * pad) / cw, (H + 2 * pad) / ch);
     this.view = { x: W / 2 - (cw * k) / 2, y: H / 2 - (ch * k) / 2, k };
+    this.fitted = true;
+    this.apply();
+  }
+
+  onResize() {
+    const [w0, h0] = this.size;
+    const w = this.el.clientWidth, h = this.el.clientHeight;
+    this.size = [w, h];
+    if (!this.view || !w || !h) return;
+    if (this.fitted) return this.fit();
+    const { x, y, k } = this.view;
+    this.view = { x: x + ((w0 - w) * k) / 2, y: y + ((h0 - h) * k) / 2, k };
     this.apply();
   }
 
@@ -58,6 +74,7 @@ export class Viewer2D {
     const { x, y, k } = this.view;
     const k2 = Math.min(Math.max(k * Math.exp(e.deltaY * 0.0015), 0.0005), 5);
     this.view = { x: x + px * (k - k2), y: y + py * (k - k2), k: k2 };
+    this.fitted = false;
     this.apply();
   }
 
@@ -79,6 +96,7 @@ export class Viewer2D {
       return;
     }
     this.view = { k, x: this.drag.x - dx, y: this.drag.y - dy };
+    if (dx || dy) this.fitted = false;
     this.apply();
   }
 

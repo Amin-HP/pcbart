@@ -9,7 +9,7 @@ be exported to KiCad and manufactured.
 ```sh
 npm install
 npm run dev        # http://localhost:5173
-npm run check      # headless clearance check over many boards (run after generator changes)
+npm run check      # headless DRC-style check over many boards (run after generator changes)
 ```
 
 Working with Claude Code? Start with [CLAUDE.md](CLAUDE.md): architecture, the rules that keep
@@ -27,7 +27,10 @@ The app has two steps:
 
 On two-layer boards the bottom image is mirrored so it reads correctly when the board is
 turned over. Vias go through the board, so each side's copper keeps clearance from every
-via, and the bottom's vias only go where the top has no copper.
+via, and the bottom's vias only go where the top has no copper. Where a bottom trace passes
+over a via that ends a top trace, it runs into that via and connects the two sides
+(*Bottom traces connect to top vias*, on by default). *Mirror image* flips a side's image
+left to right.
 
 **Save project** writes one `.pcbart.json` file with the image, every setting and moved
 parts; **Open project** (or dropping that file on the app) restores it exactly.
@@ -45,6 +48,11 @@ histogram). Each tone gets a texture, and the texture decides which board layers
 | Via rings / via field | rows of vias along the outline / a staggered via grid |
 | Silkscreen hatch / contours / halftone | white ink only |
 | Bare board window | mask opening with no copper (FR4 shows) |
+
+**Components** come from a part list you build in the board step: pick a footprint (QFN,
+TQFP, SOIC, SOT-23, crystal, 0603/0805 resistors and capacitors) and how many, with
+*+ Add component* for more rows. They are placed automatically inside the art (chips
+first); drag a part to move it.
 
 The **3D** tab shows the board with real thickness, drill holes and parts; exposed copper
 is metallic, everything else is mask. *Components* in the toolbar shows or hides the parts;
@@ -65,6 +73,12 @@ is metallic, everything else is mask. *Components* in the toolbar shows or hides
 
 Gerbers are RS-274X with X2 attributes, 4.6 mm format. Order a 2-layer, 1.6 mm board; choose
 ENIG for gold exposed copper and pick the mask colour you designed with.
+
+**Export → KiCad** downloads a KiCad 8 project (`.kicad_pcb`, `.kicad_pro`, `.kicad_dru`) to
+edit the board and run KiCad's DRC. Every piece of copper has a net (touching copper shares
+one), footprints are real footprints with pads, copper areas are zones (press **B** to fill
+them), and the net class and design rules come from the board's settings. Art traces end in
+the open on purpose, so the project tells the DRC to ignore dangling tracks and vias.
 
 ## How it works
 
@@ -105,5 +119,5 @@ puts them back.
 - [ ] More fill styles (flow-following buses)
 - [x] Component footprints as obstacles (auto-placed, draggable, pin escape)
 - [x] 3D viewer (Three.js)
-- [ ] KiCad `.kicad_pcb` export (to edit and run KiCad's DRC)
+- [x] KiCad export (to edit the board and run KiCad's DRC)
 - [ ] Functional circuits routed in the art's style
