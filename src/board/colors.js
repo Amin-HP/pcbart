@@ -29,3 +29,10 @@ export const CAD = {
   drill: '#8e959c',
   shape: '#3fd0e0',
 };
+
+// KiCad's colours for the bottom layers.
+export const CAD_BOTTOM = {
+  copper: '#4d7fc4',
+  mask: '#2fc4b2',
+  silk: '#e8b2a7',
+};

@@ -17,10 +17,17 @@ boards manufacturable, how to verify changes, and the roadmap.
 
 The app has two steps:
 
-1. **Image & tones**: load an image (**Open image…**, drag and drop, or a sample) and set up
-   its tone layers, with the original and the tone map side by side.
-2. **Board**: traces, components, vias, board outline and finish, in 2D or 3D. Drag parts to
-   move them; double-click to rotate.
+1. **Image & tones**: choose **1 layer** (art on top) or **2 layers** (art on both sides, one
+   image per side), load the image(s) (**Open image…**, drag and drop, or a sample) and set
+   up each side's tone layers, with the original and the tone map side by side.
+2. **Board**: traces, components, vias, board outline and finish, in 2D or 3D; switch between
+   the top and bottom side on two-layer boards. Drag parts to move them; double-click to
+   rotate. The outline can be a rectangle or follow the top shape, the bottom shape, or the
+   union of both.
+
+On two-layer boards the bottom image is mirrored so it reads correctly when the board is
+turned over. Vias go through the board, so each side's copper keeps clearance from every
+via, and the bottom's vias only go where the top has no copper.
 
 **Save project** writes one `.pcbart.json` file with the image, every setting and moved
 parts; **Open project** (or dropping that file on the app) restores it exactly.
@@ -49,9 +56,9 @@ is metallic, everything else is mask. *Components* in the toolbar shows or hides
 
 | File | Layer |
 |---|---|
-| `*-F_Cu.gtl` / `*-B_Cu.gbl` | top copper / bottom copper (via lands only) |
-| `*-F_Mask.gts` / `*-B_Mask.gbs` | top mask openings / bottom (fully covered) |
-| `*-F_Silkscreen.gto` | silkscreen; text is plotted with a built-in stroke font |
+| `*-F_Cu.gtl` / `*-B_Cu.gbl` | top copper / bottom copper (bottom art, or only via lands) |
+| `*-F_Mask.gts` / `*-B_Mask.gbs` | top / bottom mask openings |
+| `*-F_Silkscreen.gto` / `*-B_Silkscreen.gbo` | silkscreen (bottom on two-layer boards); text is plotted with a built-in stroke font |
 | `*-F_Paste.gtp` | paste stencil for the part pads |
 | `*-Edge_Cuts.gm1` | board outline |
 | `*-PTH.drl` | plated holes (Excellon, metric) |
@@ -93,6 +100,7 @@ puts them back.
 - [x] Tone layers with a texture per tone (exposed/covered traces, copper areas, copper grid, silkscreen hatch/contours/halftone, bare board)
 - [x] Maze, via-ring and via-field textures
 - [x] Two-step workflow (image & tones → board), save/open project
+- [x] Two layers: an image per side; outline from top, bottom or union shape
 - [x] Gerber + Excellon export
 - [ ] More fill styles (flow-following buses)
 - [x] Component footprints as obstacles (auto-placed, draggable, pin escape)

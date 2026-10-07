@@ -23,7 +23,8 @@ const toneParams = [1, 2, 3, 4].flatMap((i) => [
   { key: `style${i}`, label: `Tone ${i} texture`, type: 'select', options: STYLES, visibleIf: (s) => s.tones >= i },
 ]);
 
-// `step` says which page a section lives on: 'image' (image & tones) or 'board'.
+// `step` says which page a section lives on: 'image' (image & tones, one set of settings
+// per board side) or 'board' (shared by the whole board).
 export const SCHEMA = [
   {
     title: 'Image',
@@ -110,7 +111,13 @@ export const SCHEMA = [
     title: 'Board',
     step: 'board',
     params: [
-      { key: 'outline', label: 'Outline', type: 'select', options: [['rect', 'Rectangle'], ['contour', 'Follow shape']] },
+      {
+        key: 'outline',
+        label: 'Outline',
+        type: 'select',
+        options: [['rect', 'Rectangle'], ['contour', 'Follow top shape'], ['contour-bottom', 'Follow bottom shape'], ['contour-union', 'Follow both (union)']],
+      },
+      { type: 'note', text: 'Bottom and union need two layers; with one layer they follow the top.' },
       { key: 'margin', label: 'Margin', type: 'range', min: 0.5, max: 30, step: 0.5, unit: 'mm' },
       { key: 'cornerRadius', label: 'Corner radius', type: 'range', min: 0, max: 20, step: 0.5, unit: 'mm' },
       { key: 'label', label: 'Silkscreen label', type: 'text' },
@@ -139,6 +146,7 @@ export const SCHEMA = [
 ];
 
 export const DEFAULTS = {
+  layers: 1,
   workRes: 512,
   blur: 1,
   invert: false,
@@ -193,13 +201,22 @@ export const DEFAULTS = {
   seed: 1,
 };
 
-// Typical low-cost fab limits (JLCPCB/PCBWay standard process).
-export function fabWarnings(p) {
+// Typical low-cost fab limits (JLCPCB/PCBWay standard process). `sides` are the
+// per-side settings in use.
+export function fabWarnings(p, sides = []) {
   const w = [];
   if (p.traceWidth < 0.127) w.push('trace width below 0.127 mm');
   if (p.clearance < 0.127) w.push('clearance below 0.127 mm');
   if (p.viaDrill < 0.3) w.push('via drill below 0.3 mm');
   if ((p.viaDiameter - p.viaDrill) / 2 < 0.125) w.push('via annular ring below 0.125 mm');
-  if (p.silkWidth < 0.15) w.push('silkscreen line below 0.15 mm');
+  if (sides.some((q) => q.silkWidth < 0.15)) w.push('silkscreen line below 0.15 mm');
   return w;
 }
+
+// Settings that belong to one side of the board (its image, tones and textures). Each
+// side keeps its own copy; everything else in DEFAULTS is shared.
+export const SIDE_KEYS = SCHEMA.filter((sec) => sec.step === 'image')
+  .flatMap((sec) => sec.params.map((q) => q.key))
+  .filter((k) => k in DEFAULTS);
+export const SIDE_DEFAULTS = Object.fromEntries(SIDE_KEYS.map((k) => [k, DEFAULTS[k]]));
+export const BOARD_DEFAULTS = Object.fromEntries(Object.entries(DEFAULTS).filter(([k]) => !SIDE_KEYS.includes(k)));

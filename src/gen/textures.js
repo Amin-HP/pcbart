@@ -73,7 +73,8 @@ export function silkContours(region, p) {
 
 // Rows of vias following the outline (like the edge of a halo). The copper region is
 // filled with via-sized rings one via pitch apart, and vias are spread along each ring.
-export function viaRings(copper, p) {
+// `viaOk(x, y)` can veto a spot (e.g. copper on the other side of the board).
+export function viaRings(copper, p, viaOk = () => true) {
   const pitch = p.viaDiameter + p.clearance;
   const rings = contourRings(copper, { traceWidth: p.viaDiameter, clearance: p.clearance, maxRings: 0 });
   const placed = new NearGrid(pitch);
@@ -84,14 +85,14 @@ export function viaRings(copper, p) {
     const n = Math.max(1, Math.floor(L / (pitch * p.viaSpacing)));
     for (let k = 0; k < n; k++) {
       const [x, y] = pointAtClosed(pts, cum, (k * L) / n);
-      if (placed.tryAdd(x, y)) out.push({ x, y });
+      if (viaOk(x, y) && placed.tryAdd(x, y)) out.push({ x, y });
     }
   }
   return out;
 }
 
 // A staggered grid of vias filling the region.
-export function viaField(copper, p) {
+export function viaField(copper, p, viaOk = () => true) {
   const pitch = (p.viaDiameter + p.clearance) * p.viaSpacing;
   const inner = fromClip(offset(copper, -p.viaDiameter / 2, 'miter', 4));
   if (!inner.length) return [];
@@ -102,7 +103,7 @@ export function viaField(copper, p) {
     const y = row * rowStep;
     const shift = row % 2 ? pitch / 2 : 0;
     for (let x = Math.floor(x0 / pitch) * pitch + shift; x <= x1; x += pitch) {
-      if (pointInPolys(x, y, inner)) out.push({ x, y });
+      if (pointInPolys(x, y, inner) && viaOk(x, y)) out.push({ x, y });
     }
   }
   return out;
@@ -112,7 +113,7 @@ export function viaField(copper, p) {
 // to keep going straight), thinned by dropping some links, with vias at dead ends.
 // The grid cell is wide enough that neighbouring branches keep clearance, and a via at
 // a dead end keeps clearance from the branches beside it. Each connected piece is one net.
-export function maze(copper, p, rng, netPrefix) {
+export function maze(copper, p, rng, netPrefix, viaOk = () => true) {
   const w = p.traceWidth;
   const r = p.viaDiameter / 2;
   const cell = Math.max(w + p.clearance, r + p.clearance + w / 2);
@@ -216,7 +217,7 @@ export function maze(copper, p, rng, netPrefix) {
   const vias = [];
   for (const n of nodes.values()) {
     if (n.links.length !== 1 || rng() >= p.viaRatio) continue;
-    if (pointInPolys(n.x, n.y, viaArea) && placed.tryAdd(n.x, n.y)) vias.push({ x: n.x, y: n.y });
+    if (pointInPolys(n.x, n.y, viaArea) && viaOk(n.x, n.y) && placed.tryAdd(n.x, n.y)) vias.push({ x: n.x, y: n.y });
   }
   return { tracks, vias };
 }

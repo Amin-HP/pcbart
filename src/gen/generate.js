@@ -1,17 +1,18 @@
 // The generator pipeline:
-//   image → tone regions (darkest first) → octilinear shapes → per-tone texture → board.
+//   image(s) → tone regions (darkest first) → octilinear shapes → per-tone texture → board.
 // Each tone's texture decides which layers it uses (copper with or without mask,
-// silkscreen, bare board). Output is a renderer-independent board model in mm
-// (see src/board/model.md).
+// silkscreen, bare board). A two-layer board has its own image and tones per side.
+// Output is a renderer-independent board model in mm (see src/board/model.md).
 import { toGray, blur } from '../image/raster.js';
 import { traceContours } from '../image/contours.js';
-import { toClip, fromClip, union, difference, offset, area, pointInPolys } from '../geom/clip.js';
+import { toClip, fromClip, union, difference, intersection, offset, area, pointInPolys } from '../geom/clip.js';
 import { snapPolygon, simplifyPolygon } from '../geom/octilinear.js';
 import { bbox, polylineLength } from '../geom/polyline.js';
 import { contourRings, cutRings } from './contourFill.js';
 import { placeComponents } from './components.js';
 import { repairClearance } from './repair.js';
 import { hatch, copperGrid, halftoneDots, silkContours, viaRings, viaField, maze } from './textures.js';
+import { CopperIndex } from './copperIndex.js';
 import { mulberry32 } from '../util/rng.js';
 
 // Tones parts may sit in (their traces flow or branch around the parts).
@@ -30,150 +31,117 @@ export function tonesOf(p) {
   return out;
 }
 
-// `placement` maps a reference (e.g. "U1") to a user-chosen { footprint, x, y, rotation }
-// in shape coordinates (board coordinates minus board.offset).
-export function generate(src, p, placement = {}) {
+// `sources` = { top, bottom? } rasterised images (the bottom one already mirrored, since
+// it is seen from below); `sideParams` = { top, bottom } image/tone/texture settings per
+// side; `p` holds the shared board settings (p.layers is 1 or 2). `placement` maps a
+// reference (e.g. "U1") to a user-chosen { footprint, x, y, rotation } in shape
+// coordinates (board coordinates minus board.offset).
+export function generate(sources, p, sideParams, placement = {}) {
   const t0 = performance.now();
-  const { imageData, width: W, height: H } = src;
-
-  let gray = toGray(imageData);
-  if (p.blur > 0) gray = blur(gray, W, H, p.blur);
-  if (p.invert) gray = gray.map((v) => 1 - v);
-
-  const mmPerPx = p.artWidth / W;
   const pitch = p.traceWidth + p.clearance;
-  const sample = (x, y) => {
-    const px = Math.min(W - 1, Math.max(0, Math.floor(x / mmPerPx)));
-    const py = Math.min(H - 1, Math.max(0, Math.floor(y / mmPerPx)));
-    return gray[py * W + px];
-  };
 
-  // 1. Tone regions. Each threshold gives a cumulative "darker than" shape; a tone is
-  //    the ring between its threshold and the previous one.
-  const tones = tonesOf(p);
-  let previous = [];
-  for (const tone of tones) {
-    const loops = traceContours(gray, W, H, tone.threshold, false).map((loop) =>
-      loop.map(([x, y]) => [x * mmPerPx, y * mmPerPx]),
-    );
-    const cumulative = buildShape(loops, p);
-    tone.region = dropSlivers(previous.length ? difference(cumulative, previous) : cumulative, 0.5);
-    previous = cumulative;
+  // 1. Tone regions per side. The top image sits at the origin; the bottom image is
+  //    centred on it.
+  const top = sideRegions(sources.top, { ...p, ...sideParams.top }, null);
+  const twoSided = p.layers === 2 && !!sources.bottom;
+  const bottom = twoSided ? sideRegions(sources.bottom, { ...p, ...sideParams.bottom }, centreOf(top.box)) : null;
+
+  // 2. The outline follows the top shape, the bottom shape, their union, or is a
+  //    rectangle. Art outside a followed shape would hang off the board, so every
+  //    side's tones are clipped to it.
+  const followed = followedShape(p.outline, top, bottom);
+  if (followed) {
+    for (const side of [top, bottom]) {
+      if (!side) continue;
+      for (const tone of side.active) tone.region = intersection(tone.region, followed);
+      side.active = side.active.filter((t) => t.region.length);
+    }
   }
-  const active = tones.filter((t) => t.style !== 'none' && t.region.length);
-  const shape = active.length ? union(active.flatMap((t) => t.region)) : [];
-  const shapePolys = fromClip(shape);
 
-  // 2. Parts sit in the trace and maze tones (or anywhere in the art if there are none);
-  //    their keep-out boxes are cut out of every tone.
-  const partTones = active.filter((t) => PART_STYLES.includes(t.style));
-  const partArea = partTones.length ? union(partTones.flatMap((t) => t.region)) : shape;
+  // 3. Parts (top side only) sit in the top's trace and maze tones (or anywhere in its
+  //    art); their keep-out boxes are cut out of every top tone.
+  const partTones = top.active.filter((t) => PART_STYLES.includes(t.style));
+  const partArea = partTones.length ? union(partTones.flatMap((t) => t.region)) : top.shape;
   const placementRng = mulberry32((p.seed * 2654435761) ^ 0x5bd1e995);
   const { components, unplaced, overlaps } = p.parts
     ? placeComponents(fromClip(partArea), p, placementRng, placement)
     : { components: [], unplaced: 0, overlaps: 0 };
   const holes = components.length ? closeGaps(toClip(components.map((c) => boxPolygon(c.hole))), pitch) : [];
 
-  // 3. Texture each tone. Copper tones are shrunk by half the clearance on every side,
-  //    so copper in neighbouring tones always keeps the full clearance.
-  const tracks = [], vias = [], zones = [], windows = [], silk = [];
+  // 4. Top side: textures, part fan-out, clearance repair.
   const rng = mulberry32(p.seed);
-  let ringCount = 0;
-  for (const tone of active) {
-    const region = holes.length ? difference(tone.region, holes) : tone.region;
-    const copper = offset(region, -p.clearance / 2, 'miter', 4);
-    switch (tone.style) {
-      case 'traces':
-      case 'traces-masked': {
-        const exposed = tone.style === 'traces';
-        const viaArea = fromClip(offset(copper, -p.viaDiameter / 2, 'miter', 4));
-        const art = cutRings(contourRings(copper, p), p, rng, (x, y) => pointInPolys(x, y, viaArea));
-        ringCount += art.ringCount;
-        for (const t of art.tracks) tracks.push({ ...t, exposed });
-        for (const v of art.vias) vias.push({ ...v, art: true, exposed });
-        break;
-      }
-      case 'pour':
-      case 'pour-masked':
-        if (copper.length) zones.push({ layer: 'F.Cu', polys: fromClip(copper), exposed: tone.style === 'pour' });
-        break;
-      case 'grid': {
-        // Grid lines cross each other, so they share a net (one piece of copper).
-        const net = `ART_GRID_${tone.index}`;
-        for (const t of copperGrid(copper, p)) tracks.push({ ...t, layer: 'F.Cu', width: p.gridWidth, net, fixed: true, exposed: true });
-        break;
-      }
-      case 'maze': {
-        const m = maze(copper, p, rng, `ART_MAZE_${tone.index}`);
-        for (const t of m.tracks) tracks.push({ ...t, layer: 'F.Cu', width: p.traceWidth, fixed: true, exposed: true });
-        for (const v of m.vias) vias.push({ ...v, diameter: p.viaDiameter, drill: p.viaDrill, exposed: true });
-        break;
-      }
-      case 'via-rings':
-      case 'via-field':
-        for (const v of tone.style === 'via-rings' ? viaRings(copper, p) : viaField(copper, p)) {
-          vias.push({ ...v, diameter: p.viaDiameter, drill: p.viaDrill, exposed: true });
-        }
-        break;
-      case 'silk-hatch':
-        for (const pts of hatch(offset(region, -p.silkWidth, 'miter', 4), p.silkPitch, p.hatchAngle)) {
-          silk.push({ kind: 'line', layer: 'F.SilkS', width: p.silkWidth, pts, closed: false });
-        }
-        break;
-      case 'silk-contour':
-        for (const r of silkContours(offset(region, -p.silkWidth / 2, 'miter', 4), p)) {
-          silk.push({ kind: 'line', layer: 'F.SilkS', width: p.silkWidth, ...r });
-        }
-        break;
-      case 'silk-dots': {
-        const span = Math.max(0.01, tone.threshold - tone.low);
-        const shade = (x, y) => (tone.threshold - sample(x, y)) / span;
-        for (const d of halftoneDots(region, p, shade)) silk.push({ kind: 'dot', layer: 'F.SilkS', ...d });
-        break;
-      }
-      case 'bare':
-        if (copper.length) windows.push(fromClip(copper));
-        break;
-    }
-  }
-
-  // Fan-out copper is exposed when its part sits in a tone with the mask open.
-  const exposedArea = fromClip(union(active.filter((t) => ['traces', 'maze'].includes(t.style)).flatMap((t) => t.region)));
+  const topArt = textureSide(top, { ...p, ...sideParams.top }, { side: 'F', holes, rng });
+  const exposedArea = fromClip(union(top.active.filter((t) => ['traces', 'maze'].includes(t.style)).flatMap((t) => t.region)));
   for (const c of components) {
     const exposed = pointInPolys(c.x, c.y, exposedArea);
-    for (const t of c.tracks) tracks.push({ ...t, fixed: true, exposed });
-    for (const v of c.vias) vias.push({ ...v, exposed });
+    for (const t of c.tracks) topArt.tracks.push({ ...t, fixed: true, exposed });
+    for (const v of c.vias) topArt.vias.push({ ...v, exposed, side: 'F' });
+  }
+  const topRepaired = repairClearance(topArt.tracks, topArt.vias, components.flatMap((c) => c.pads), p);
+
+  // 5. Bottom side. Vias go through the board: bottom copper flows around every top via,
+  //    and a bottom via may only go where the top has no copper within clearance.
+  let tracks = topRepaired.tracks;
+  let vias = topRepaired.vias;
+  const zones = [...topArt.zones], windows = [...topArt.windows], silk = [...topArt.silk];
+  let ringCount = topArt.ringCount, repairs = topRepaired.repairs;
+  if (bottom) {
+    const topCopper = new CopperIndex();
+    for (const t of tracks) topCopper.addTrack(t);
+    for (const v of vias) topCopper.addCircle(v.x, v.y, v.diameter / 2);
+    for (const c of components) for (const pd of c.pads) topCopper.addBox(pd);
+    for (const z of topArt.zones) topCopper.addZone(z.polys);
+    const keepouts = vias.length ? toClip(vias.map((v) => disc(v.x, v.y, v.diameter / 2 + p.clearance))) : [];
+    const bottomArt = textureSide(bottom, { ...p, ...sideParams.bottom }, {
+      side: 'B',
+      keepouts,
+      rng,
+      viaOk: (x, y) => topCopper.fits(x, y, p.viaDiameter / 2, p.clearance),
+    });
+    // Top vias are obstacles for bottom traces (they're not art here, so never dropped).
+    const bottomRepaired = repairClearance(bottomArt.tracks, [...vias.map(({ art: _a, ...v }) => v), ...bottomArt.vias], [], p);
+    tracks = [...tracks, ...bottomRepaired.tracks];
+    vias = bottomRepaired.vias;
+    zones.push(...bottomArt.zones);
+    windows.push(...bottomArt.windows);
+    silk.push(...bottomArt.silk);
+    ringCount += bottomArt.ringCount;
+    repairs += bottomRepaired.repairs;
   }
 
-  const repaired = repairClearance(tracks, vias, components.flatMap((c) => c.pads), p);
+  // 6. Outline, then move everything so the board's top-left corner is the origin
+  //    (KiCad likes positive coordinates).
+  const shapes = [top.shape, bottom?.shape].filter((s) => s?.length);
+  const artPolys = shapes.length ? fromClip(union(shapes.flat())) : [];
+  const artBox = artPolys.length ? bboxAll(artPolys) : top.box;
+  const outline = makeOutline(followed, artBox, p);
 
-  const artBox = shapePolys.length ? bboxAll(shapePolys) : [0, 0, W * mmPerPx, H * mmPerPx];
-  const outline = makeOutline(shape, artBox, p);
-
-  // Put the board's top-left corner at the origin (KiCad likes positive coordinates).
   const [bx0, by0, bx1, by1] = bboxAll(outline);
   const dx = -bx0, dy = -by0;
   const move = (pts) => pts.map(([x, y]) => [x + dx, y + dy]);
   const movePt = (o) => ({ ...o, x: o.x + dx, y: o.y + dy });
   const moveBox = ([x0, y0, x1, y1]) => [x0 + dx, y0 + dy, x1 + dx, y1 + dy];
+  const sourceBox = (side) => side && { x: side.box[0] + dx, y: side.box[1] + dy, width: side.box[2] - side.box[0], height: side.box[3] - side.box[1] };
 
-  const flaggedTracks = repaired.tracks.map((t) => ({ ...t, pts: move(t.pts) }));
-  const flaggedVias = repaired.vias.map(movePt);
+  const movedTracks = tracks.map((t) => ({ ...t, pts: move(t.pts) }));
+  const movedVias = vias.map(movePt);
   const board = {
     units: 'mm',
+    layers: bottom ? 2 : 1,
     width: bx1 - bx0,
     height: by1 - by0,
     offset: { x: dx, y: dy },
     outline: outline.map(move),
-    shape: shapePolys.map(move),
-    tracks: flaggedTracks.map(({ layer, width, closed, pts, net }) => ({ layer, width, closed, pts, ...(net && { net }) })),
-    vias: flaggedVias.map(({ x, y, diameter, drill }) => ({ x, y, diameter, drill })),
+    shapes: { top: fromClip(top.shape).map(move), bottom: bottom ? fromClip(bottom.shape).map(move) : [] },
+    tracks: movedTracks.map(({ layer, width, closed, pts, net }) => ({ layer, width, closed, pts, ...(net && { net }) })),
+    vias: movedVias.map(({ x, y, diameter, drill }) => ({ x, y, diameter, drill })),
     zones: zones.map((z) => ({ layer: z.layer, polys: z.polys.map(move) })),
-    pads: components.flatMap((c) => c.pads.map(movePt)),
+    pads: components.flatMap((c) => c.pads.map((pd) => ({ ...movePt(pd), layer: 'F.Cu' }))),
     components: components.map((c) => ({
       ref: c.ref,
       footprint: c.footprint,
       kind: c.kind,
+      side: 'top',
       x: c.x + dx,
       y: c.y + dy,
       rotation: c.rotation,
@@ -182,10 +150,10 @@ export function generate(src, p, placement = {}) {
     })),
     maskOpenings: [],
     silk: [],
-    source: { x: dx, y: dy, width: W * mmPerPx, height: H * mmPerPx },
+    sources: { top: sourceBox(top), bottom: sourceBox(bottom) },
   };
 
-  board.maskOpenings = maskOpenings(board, flaggedTracks, flaggedVias, zones, windows, move, p);
+  board.maskOpenings = maskOpenings(board, movedTracks, movedVias, zones, windows, move, p);
   const moveSilk = (s) => (s.kind === 'line' ? { ...s, pts: move(s.pts) } : movePt(s));
   board.silk = [
     ...silk.map(moveSilk),
@@ -200,11 +168,140 @@ export function generate(src, p, placement = {}) {
     components: board.components.length,
     unplaced,
     overlaps,
-    repairs: repaired.repairs,
+    repairs,
     copperLength: board.tracks.reduce((s, t) => s + polylineLength(t.pts, t.closed), 0),
   };
 
-  return { board, gray, tones, ms: performance.now() - t0 };
+  const sideInfo = (side) => side && { gray: side.gray, tones: side.tones, width: side.width, height: side.height };
+  return { board, sides: { top: sideInfo(top), bottom: sideInfo(bottom) }, ms: performance.now() - t0 };
+}
+
+// Tone regions for one side's image, in board millimetres. With `centre`, the image is
+// placed so its centre lands there (how the bottom image lines up with the top).
+function sideRegions(src, q, centre) {
+  const { imageData, width: W, height: H } = src;
+  let gray = toGray(imageData);
+  if (q.blur > 0) gray = blur(gray, W, H, q.blur);
+  if (q.invert) gray = gray.map((v) => 1 - v);
+
+  const mmPerPx = q.artWidth / W;
+  const ox = centre ? centre[0] - (W * mmPerPx) / 2 : 0;
+  const oy = centre ? centre[1] - (H * mmPerPx) / 2 : 0;
+  const sample = (x, y) => {
+    const px = Math.min(W - 1, Math.max(0, Math.floor((x - ox) / mmPerPx)));
+    const py = Math.min(H - 1, Math.max(0, Math.floor((y - oy) / mmPerPx)));
+    return gray[py * W + px];
+  };
+
+  // Each threshold gives a cumulative "darker than" shape; a tone is the band between
+  // its threshold and the previous one.
+  const tones = tonesOf(q);
+  let previous = [];
+  for (const tone of tones) {
+    const loops = traceContours(gray, W, H, tone.threshold, false).map((loop) =>
+      loop.map(([x, y]) => [ox + x * mmPerPx, oy + y * mmPerPx]),
+    );
+    const cumulative = buildShape(loops, q);
+    tone.region = dropSlivers(previous.length ? difference(cumulative, previous) : cumulative, 0.5);
+    previous = cumulative;
+  }
+  const active = tones.filter((t) => t.style !== 'none' && t.region.length);
+  return {
+    gray,
+    tones,
+    active,
+    sample,
+    width: W,
+    height: H,
+    box: [ox, oy, ox + W * mmPerPx, oy + H * mmPerPx],
+    get shape() {
+      return this.active.length ? union(this.active.flatMap((t) => t.region)) : [];
+    },
+  };
+}
+
+const centreOf = ([x0, y0, x1, y1]) => [(x0 + x1) / 2, (y0 + y1) / 2];
+
+function followedShape(outline, top, bottom) {
+  if (outline === 'rect') return null;
+  let shape = top.shape;
+  if (outline === 'contour-bottom' && bottom) shape = bottom.shape;
+  if (outline === 'contour-union' && bottom) shape = union([...top.shape, ...bottom.shape]);
+  return shape.length ? shape : null;
+}
+
+// Textures every tone of one side. `side` is 'F' or 'B' (layer prefix). Copper tones are
+// shrunk by half the clearance on every side, so copper in neighbouring tones always
+// keeps the full clearance; `holes` (part keep-outs) and `keepouts` (discs around the
+// other side's vias) are cut out first, and `viaOk` can veto via spots.
+function textureSide(sideData, q, { side, holes = [], keepouts = [], rng, viaOk = () => true }) {
+  const tracks = [], vias = [], zones = [], windows = [], silk = [];
+  const cu = `${side}.Cu`, silkLayer = `${side}.SilkS`;
+  const newVia = (v, exposed, extra = {}) => ({ ...v, diameter: q.viaDiameter, drill: q.viaDrill, exposed, side, ...extra });
+  let ringCount = 0;
+  for (const tone of sideData.active) {
+    let region = holes.length ? difference(tone.region, holes) : tone.region;
+    let copper = offset(region, -q.clearance / 2, 'miter', 4);
+    if (keepouts.length) copper = difference(copper, keepouts);
+    switch (tone.style) {
+      case 'traces':
+      case 'traces-masked': {
+        const exposed = tone.style === 'traces';
+        const viaArea = fromClip(offset(copper, -q.viaDiameter / 2, 'miter', 4));
+        const art = cutRings(contourRings(copper, q), q, rng, (x, y) => pointInPolys(x, y, viaArea) && viaOk(x, y));
+        ringCount += art.ringCount;
+        for (const t of art.tracks) tracks.push({ ...t, layer: cu, exposed });
+        for (const v of art.vias) vias.push({ ...v, art: true, exposed, side });
+        break;
+      }
+      case 'pour':
+      case 'pour-masked':
+        if (copper.length) zones.push({ layer: cu, polys: fromClip(copper), exposed: tone.style === 'pour' });
+        break;
+      case 'grid': {
+        // Grid lines cross each other, so they share a net (one piece of copper).
+        const net = `ART_GRID_${side}${tone.index}`;
+        for (const t of copperGrid(copper, q)) tracks.push({ ...t, layer: cu, width: q.gridWidth, net, fixed: true, exposed: true });
+        break;
+      }
+      case 'maze': {
+        const m = maze(copper, q, rng, `ART_MAZE_${side}${tone.index}`, viaOk);
+        for (const t of m.tracks) tracks.push({ ...t, layer: cu, width: q.traceWidth, fixed: true, exposed: true });
+        for (const v of m.vias) vias.push(newVia(v, true));
+        break;
+      }
+      case 'via-rings':
+      case 'via-field':
+        for (const v of tone.style === 'via-rings' ? viaRings(copper, q, viaOk) : viaField(copper, q, viaOk)) vias.push(newVia(v, true));
+        break;
+      case 'silk-hatch':
+        for (const pts of hatch(offset(region, -q.silkWidth, 'miter', 4), q.silkPitch, q.hatchAngle)) {
+          silk.push({ kind: 'line', layer: silkLayer, width: q.silkWidth, pts, closed: false });
+        }
+        break;
+      case 'silk-contour':
+        for (const r of silkContours(offset(region, -q.silkWidth / 2, 'miter', 4), q)) {
+          silk.push({ kind: 'line', layer: silkLayer, width: q.silkWidth, ...r });
+        }
+        break;
+      case 'silk-dots': {
+        const span = Math.max(0.01, tone.threshold - tone.low);
+        const shade = (x, y) => (tone.threshold - sideData.sample(x, y)) / span;
+        for (const d of halftoneDots(region, q, shade)) silk.push({ kind: 'dot', layer: silkLayer, ...d });
+        break;
+      }
+      case 'bare':
+        if (copper.length) windows.push({ layer: `${side}.Mask`, polys: fromClip(copper) });
+        break;
+    }
+  }
+  return { tracks, vias, zones, windows, silk, ringCount };
+}
+
+// A 16-gon around (x, y) whose edges stay outside radius r (circumscribed).
+function disc(x, y, r) {
+  const R = r / Math.cos(Math.PI / 16);
+  return Array.from({ length: 16 }, (_, i) => [x + R * Math.cos((i * Math.PI) / 8), y + R * Math.sin((i * Math.PI) / 8)]);
 }
 
 export function buildShape(loops, p) {
@@ -242,9 +339,10 @@ function dropSlivers(paths, width) {
   return offset(offset(paths, -width / 2, 'miter', 4), width / 2, 'miter', 4);
 }
 
-function makeOutline(shape, [x0, y0, x1, y1], p) {
-  if (p.outline === 'contour' && shape.length) {
-    return fromClip(offset(shape, p.margin, 'round').filter((path) => area(path) > 0));
+// `followed` is the shape a shape-following outline grows from, or null for a rectangle.
+function makeOutline(followed, [x0, y0, x1, y1], p) {
+  if (followed?.length) {
+    return fromClip(offset(followed, p.margin, 'round').filter((path) => area(path) > 0));
   }
   return [roundedRect(x0 - p.margin, y0 - p.margin, x1 + p.margin, y1 + p.margin, p.cornerRadius)];
 }
@@ -268,20 +366,23 @@ function roundedRect(x0, y0, x1, y1, r) {
   return pts;
 }
 
+// Openings on the side each item was made for; a via is only opened on its own side
+// (it stays tented on the other).
 function maskOpenings(board, tracks, vias, zones, windows, move, p) {
   const out = [];
   const grow = 2 * p.maskExpansion;
+  const maskOf = (layer) => `${layer[0]}.Mask`;
   for (const t of tracks) {
-    if (t.exposed) out.push({ kind: 'track', layer: 'F.Mask', pts: t.pts, closed: t.closed, width: t.width + grow });
+    if (t.exposed) out.push({ kind: 'track', layer: maskOf(t.layer), pts: t.pts, closed: t.closed, width: t.width + grow });
   }
   for (const v of vias) {
-    if (v.exposed && !p.tentVias) out.push({ kind: 'circle', layer: 'F.Mask', x: v.x, y: v.y, diameter: v.diameter + grow });
+    if (v.exposed && !p.tentVias) out.push({ kind: 'circle', layer: `${v.side ?? 'F'}.Mask`, x: v.x, y: v.y, diameter: v.diameter + grow });
   }
   // Copper areas and bare-board windows are openings shaped like their region.
   for (const z of zones) {
-    if (z.exposed) out.push({ kind: 'poly', layer: 'F.Mask', polys: fromClip(offset(toClip(z.polys.map(move)), p.maskExpansion, 'miter', 4)) });
+    if (z.exposed) out.push({ kind: 'poly', layer: maskOf(z.layer), polys: fromClip(offset(toClip(z.polys.map(move)), p.maskExpansion, 'miter', 4)) });
   }
-  for (const w of windows) out.push({ kind: 'poly', layer: 'F.Mask', polys: w.map(move) });
+  for (const w of windows) out.push({ kind: 'poly', layer: w.layer, polys: w.polys.map(move) });
   // Pads are always exposed so they can be soldered.
   for (const pd of board.pads) {
     out.push({ kind: 'rect', layer: 'F.Mask', x: pd.x, y: pd.y, w: pd.w + grow, h: pd.h + grow, rx: pd.rx + p.maskExpansion });

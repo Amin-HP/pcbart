@@ -183,6 +183,29 @@ body {
   flex-wrap: wrap;
   flex: 1;
 }
+.segmented.wide,
+.tabs.wide {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+}
+.side-panel .input {
+  border-bottom: 1px solid var(--line);
+}
+.frame {
+  position: relative;
+}
+.frame .placeholder {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+.mirror {
+  transform: scaleX(-1);
+}
 .legend-item {
   display: flex;
   align-items: center;
@@ -214,10 +237,10 @@ body {
   grid-template-columns: 1fr 1fr;
   gap: 8px;
 }
-#source-name:empty {
+.source-name:empty {
   display: none;
 }
-#source-name {
+.source-name {
   color: var(--muted);
   font-size: 11px;
   overflow: hidden;

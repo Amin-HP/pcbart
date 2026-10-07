@@ -31,8 +31,9 @@ export function imageToDataUrl(img, maxDim = 2048) {
   return canvas.toDataURL('image/png');
 }
 
-// Scales so the longest side is maxDim px, flattened onto white.
-export function rasterize(img, maxDim) {
+// Scales so the longest side is maxDim px, flattened onto white. `flipX` mirrors the image
+// (the bottom side of a board is seen from below).
+export function rasterize(img, maxDim, { flipX = false } = {}) {
   const iw = img.naturalWidth || img.width;
   const ih = img.naturalHeight || img.height;
   const k = maxDim / Math.max(iw, ih);
@@ -44,6 +45,10 @@ export function rasterize(img, maxDim) {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.fillStyle = '#fff';
   ctx.fillRect(0, 0, w, h);
+  if (flipX) {
+    ctx.translate(w, 0);
+    ctx.scale(-1, 1);
+  }
   ctx.drawImage(img, 0, 0, w, h);
   return { imageData: ctx.getImageData(0, 0, w, h), width: w, height: h, href: canvas.toDataURL('image/png') };
 }

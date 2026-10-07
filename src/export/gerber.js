@@ -9,48 +9,55 @@ const VERSION = '0.4';
 export function fabricationFiles(board, name = 'pcb-art') {
   const H = board.height;
   const layer = (fn, polarity) => new GerberLayer(fn, polarity, H);
-  const open = (kind) => board.maskOpenings.filter((o) => o.kind === kind);
+  const on = (side) => (o) => (o.layer ?? 'F.Cu')[0] === side;
 
-  // Top copper: zones first (their holes are cleared), then everything drawn on top.
-  const fCu = layer('Copper,L1,Top', 'Positive');
-  for (const z of board.zones ?? []) fCu.regionsWithHoles(z.polys);
-  for (const t of board.tracks) fCu.polyline(t.pts, t.closed, t.width);
-  for (const v of board.vias) fCu.flashCircle(v.x, v.y, v.diameter);
-  for (const pd of board.pads) fCu.roundRect(pd);
-
-  // Bottom copper: only the via lands (vias are plated through to the bottom).
-  const bCu = layer('Copper,L2,Bot', 'Positive');
-  for (const v of board.vias) bCu.flashCircle(v.x, v.y, v.diameter);
+  // Copper: zones first (their holes are cleared), then everything drawn on top. Vias
+  // are plated through, so every via has a land on both sides.
+  const copper = (side, fn) => {
+    const g = layer(fn, 'Positive');
+    for (const z of (board.zones ?? []).filter(on(side))) g.regionsWithHoles(z.polys);
+    for (const t of board.tracks.filter(on(side))) g.polyline(t.pts, t.closed, t.width);
+    for (const v of board.vias) g.flashCircle(v.x, v.y, v.diameter);
+    for (const pd of board.pads.filter(on(side))) g.roundRect(pd);
+    return g;
+  };
 
   // Solder mask files show the openings (negative polarity, as KiCad writes them).
-  const fMask = layer('Soldermask,Top', 'Negative');
-  for (const o of open('poly')) fMask.regionsWithHoles(o.polys);
-  for (const o of open('track')) fMask.polyline(o.pts, o.closed, o.width);
-  for (const o of open('circle')) fMask.flashCircle(o.x, o.y, o.diameter);
-  for (const o of open('rect')) fMask.roundRect(o);
-  const bMask = layer('Soldermask,Bot', 'Negative'); // bottom fully covered (vias tented)
+  const mask = (side, fn) => {
+    const g = layer(fn, 'Negative');
+    const open = board.maskOpenings.filter(on(side));
+    for (const o of open.filter((o) => o.kind === 'poly')) g.regionsWithHoles(o.polys);
+    for (const o of open.filter((o) => o.kind === 'track')) g.polyline(o.pts, o.closed, o.width);
+    for (const o of open.filter((o) => o.kind === 'circle')) g.flashCircle(o.x, o.y, o.diameter);
+    for (const o of open.filter((o) => o.kind === 'rect')) g.roundRect(o);
+    return g;
+  };
 
-  const fSilk = layer('Legend,Top', 'Positive');
-  for (const s of board.silk) {
-    if (s.kind === 'line') fSilk.polyline(s.pts, s.closed, s.width);
-    else if (s.kind === 'dot') fSilk.flashCircle(s.x, s.y, s.r * 2);
-    else if (s.kind === 'text') {
-      for (const pts of strokeText(s.text, s.x, s.y, s.size, s.anchor)) fSilk.polyline(pts, false, strokeWidthFor(s.size));
+  const legend = (side, fn) => {
+    const g = layer(fn, 'Positive');
+    for (const s of board.silk.filter(on(side))) {
+      if (s.kind === 'line') g.polyline(s.pts, s.closed, s.width);
+      else if (s.kind === 'dot') g.flashCircle(s.x, s.y, s.r * 2);
+      else if (s.kind === 'text') {
+        for (const pts of strokeText(s.text, s.x, s.y, s.size, s.anchor)) g.polyline(pts, false, strokeWidthFor(s.size));
+      }
     }
-  }
+    return g;
+  };
 
   const fPaste = layer('Paste,Top', 'Positive');
-  for (const pd of board.pads) fPaste.roundRect(pd);
+  for (const pd of board.pads.filter(on('F'))) fPaste.roundRect(pd);
 
   const edge = layer('Profile,NP', 'Positive');
   for (const poly of board.outline) edge.polyline(poly, true, 0.1);
 
   return {
-    [`${name}-F_Cu.gtl`]: fCu.text(),
-    [`${name}-B_Cu.gbl`]: bCu.text(),
-    [`${name}-F_Mask.gts`]: fMask.text(),
-    [`${name}-B_Mask.gbs`]: bMask.text(),
-    [`${name}-F_Silkscreen.gto`]: fSilk.text(),
+    [`${name}-F_Cu.gtl`]: copper('F', 'Copper,L1,Top').text(),
+    [`${name}-B_Cu.gbl`]: copper('B', 'Copper,L2,Bot').text(),
+    [`${name}-F_Mask.gts`]: mask('F', 'Soldermask,Top').text(),
+    [`${name}-B_Mask.gbs`]: mask('B', 'Soldermask,Bot').text(),
+    [`${name}-F_Silkscreen.gto`]: legend('F', 'Legend,Top').text(),
+    ...(board.layers === 2 && { [`${name}-B_Silkscreen.gbo`]: legend('B', 'Legend,Bot').text() }),
     [`${name}-F_Paste.gtp`]: fPaste.text(),
     [`${name}-Edge_Cuts.gm1`]: edge.text(),
     [`${name}-PTH.drl`]: drillFile(board),
@@ -194,17 +201,18 @@ function readme(board, name) {
     `${name} — fabrication files from PCB Art ${VERSION}`,
     '',
     `Board size:     ${board.width.toFixed(2)} × ${board.height.toFixed(2)} mm`,
-    'Layers:         2 (top art, bottom via lands only)',
+    `Layers:         2 copper (${board.layers === 2 ? 'art on both sides' : 'top art, bottom via lands only'})`,
     'Thickness:      1.6 mm (suggested)',
     `Drills:         ${board.vias.length} plated holes, ${drills.map((d) => `${d} mm`).join(', ') || 'none'}`,
     `Components:     ${board.components.length} footprints (pads on top copper, paste on F_Paste)`,
     '',
     'Files',
     `  ${name}-F_Cu.gtl          top copper`,
-    `  ${name}-B_Cu.gbl          bottom copper (via lands)`,
+    `  ${name}-B_Cu.gbl          bottom copper${board.layers === 2 ? '' : ' (via lands)'}`,
     `  ${name}-F_Mask.gts        top solder mask (openings)`,
-    `  ${name}-B_Mask.gbs        bottom solder mask (no openings, vias tented)`,
+    `  ${name}-B_Mask.gbs        bottom solder mask (openings${board.layers === 2 ? '' : '; none, vias tented'})`,
     `  ${name}-F_Silkscreen.gto  top silkscreen`,
+    ...(board.layers === 2 ? [`  ${name}-B_Silkscreen.gbo  bottom silkscreen`] : []),
     `  ${name}-F_Paste.gtp       top paste stencil`,
     `  ${name}-Edge_Cuts.gm1     board outline`,
     `  ${name}-PTH.drl           plated drill holes (Excellon, metric)`,

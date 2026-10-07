@@ -1,5 +1,6 @@
 // 3D board view (Three.js). The board is a 1.6 mm slab with real drill holes; its top
-// face is painted with maps rendered from the same board model as the 2D view:
+// face (and bottom face, on two-layer boards) is painted with maps rendered from the same
+// board model as the 2D view:
 // colour (the realistic render), metalness (white only where copper is exposed) and a
 // bump map (copper and silkscreen stand slightly proud). Parts are simple 3D bodies.
 // Board coordinates (mm, Y down) map to world X = x, Y = -y, Z up.
@@ -40,13 +41,17 @@ export class Viewer3D {
     this.sun.shadow.mapSize.set(2048, 2048);
     this.sun.shadow.bias = -0.0004;
     this.sun.shadow.normalBias = 0.02;
-    this.scene.add(this.sun, this.sun.target, new THREE.HemisphereLight('#dfe8ff', '#1a1a1a', 0.25));
+    // A soft light from below so the bottom side reads when the board is turned over.
+    const under = new THREE.DirectionalLight('#ffffff', 1.1);
+    under.position.set(0, 0, -1);
+    this.scene.add(this.sun, this.sun.target, under, new THREE.HemisphereLight('#dfe8ff', '#3a3a3a', 0.25));
 
     this.materials = partMaterials();
     this.group = null;
     this.partsGroup = null;
     this.showParts = true;
     this.board = null;
+    this.side = 'top';
     this.token = 0;
     new ResizeObserver(() => this.resize()).observe(el);
   }
@@ -54,14 +59,18 @@ export class Viewer3D {
   // Rebuilds the scene for a board. Texture rendering is async; a newer call wins.
   async show(board, { finish, maskColor, refit }) {
     const token = ++this.token;
-    const maps = await boardMaps(board, finish, maskColor);
+    const [maps, bottomMaps] = await Promise.all([
+      boardMaps(board, finish, maskColor, 'top'),
+      board.layers === 2 ? boardMaps(board, finish, maskColor, 'bottom') : null,
+    ]);
+    const all = [maps, bottomMaps].filter(Boolean);
     if (token !== this.token) {
-      Object.values(maps).forEach((t) => t.dispose());
+      for (const m of all) Object.values(m).forEach((t) => t.dispose());
       return;
     }
-    maps.color.anisotropy = maps.metal.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
+    for (const m of all) m.color.anisotropy = m.metal.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
 
-    const group = boardMesh(board, maps, maskColor);
+    const group = boardMesh(board, maps, bottomMaps, maskColor);
     this.partsGroup = partMeshes(board, this.materials);
     this.partsGroup.visible = this.showParts;
     group.add(this.partsGroup);
@@ -76,7 +85,7 @@ export class Viewer3D {
     const firstBoard = !this.board;
     this.board = board;
     this.placeSun();
-    if (refit || firstBoard) this.fit();
+    if (refit || firstBoard) this.fit(this.side);
   }
 
   setPartsVisible(visible) {
@@ -84,13 +93,18 @@ export class Viewer3D {
     if (this.partsGroup) this.partsGroup.visible = visible;
   }
 
-  fit() {
+  // Frames the board from above (`side` 'top') or from below ('bottom').
+  fit(side = this.side) {
+    this.side = side;
     if (!this.board) return;
     const { width: W, height: H } = this.board;
     const size = Math.max(W, H);
     const cx = W / 2, cy = -H / 2;
     const d = size * 1.7;
-    this.camera.position.set(cx, cy - d * 0.7, d * 0.8);
+    // The bottom art is mirrored left-right (the board turned over like a book), so the
+    // camera looks at it from the far side to keep it upright.
+    if (side === 'bottom') this.camera.position.set(cx, cy + d * 0.7, -d * 0.8);
+    else this.camera.position.set(cx, cy - d * 0.7, d * 0.8);
     this.camera.near = size / 40;
     this.camera.far = size * 30;
     this.camera.updateProjectionMatrix();
@@ -134,11 +148,13 @@ export class Viewer3D {
 
 // ---- board -------------------------------------------------------------
 
-async function boardMaps(board, finish, maskColor) {
+// Maps for one side, in board coordinates (not mirrored): the bottom face's UVs use the
+// same mapping, so the art lands where it belongs when seen from below.
+async function boardMaps(board, finish, maskColor, side) {
   const k = Math.min(MAX_TEXTURE / board.width, MAX_TEXTURE / board.height, 30); // px per mm
   const size = (s) => [Math.round(board.width * k * s), Math.round(board.height * k * s)];
   const layers = { parts: false, drill: false, shape: false, source: false };
-  const base = { mode: 'real', layers, finish, maskColor, forExport: true };
+  const base = { mode: 'real', layers, finish, maskColor, forExport: true, side, mirror: false };
   const flat = { substrate: '#000', mask: '#000', tintOpacity: 0 };
 
   const [color, metal, bump] = await Promise.all([
@@ -188,7 +204,7 @@ function rasterize(svg) {
   });
 }
 
-function boardMesh(board, maps, maskColor) {
+function boardMesh(board, maps, bottomMaps, maskColor) {
   const { width: W, height: H } = board;
   const shapes = board.outline.map((poly) => new THREE.Shape(poly.map(([x, y]) => new THREE.Vector2(x, -y))));
   for (const v of board.vias) {
@@ -210,31 +226,37 @@ function boardMesh(board, maps, maskColor) {
   slab.receiveShadow = true;
   group.add(slab);
 
-  // Top surface carries the rendered layers; UVs map board mm onto the textures.
-  const topGeo = new THREE.ShapeGeometry(shapes, 10);
-  const pos = topGeo.attributes.position;
-  const uv = topGeo.attributes.uv;
-  for (let i = 0; i < pos.count; i++) uv.setXY(i, pos.getX(i) / W, 1 + pos.getY(i) / H);
-  const top = new THREE.Mesh(
-    topGeo,
-    new THREE.MeshStandardMaterial({
-      map: maps.color,
-      metalnessMap: maps.metal,
-      metalness: 1,
-      roughnessMap: maps.rough,
-      roughness: 1,
-      bumpMap: maps.bump,
-      bumpScale: 0.6,
-      // Drawn over the slab's own top face, which sits 2 µm below: without an offset
-      // the two z-fight into streaks.
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -4,
-    }),
-  );
-  top.position.z = THICKNESS + 0.002;
-  top.receiveShadow = true;
-  group.add(top);
+  // The surfaces carry the rendered layers; UVs map board mm onto the textures.
+  const surface = (m, z, material = {}) => {
+    const geo = new THREE.ShapeGeometry(shapes, 10);
+    const pos = geo.attributes.position;
+    const uv = geo.attributes.uv;
+    for (let i = 0; i < pos.count; i++) uv.setXY(i, pos.getX(i) / W, 1 + pos.getY(i) / H);
+    const mesh = new THREE.Mesh(
+      geo,
+      new THREE.MeshStandardMaterial({
+        map: m.color,
+        metalnessMap: m.metal,
+        metalness: 1,
+        roughnessMap: m.rough,
+        roughness: 1,
+        bumpMap: m.bump,
+        bumpScale: 0.6,
+        // Drawn over the slab's own face, 2 µm away: without an offset the two
+        // z-fight into streaks.
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -4,
+        ...material,
+      }),
+    );
+    mesh.position.z = z;
+    mesh.receiveShadow = true;
+    group.add(mesh);
+  };
+  surface(maps, THICKNESS + 0.002);
+  // The bottom face points down: same geometry, seen from its back.
+  if (bottomMaps) surface(bottomMaps, -0.002, { side: THREE.BackSide });
   return group;
 }
 

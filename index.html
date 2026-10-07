@@ -33,26 +33,27 @@
       <section id="page-image" class="page">
         <aside class="sidebar">
           <section class="input">
-            <div class="input-row">
-              <label class="btn primary file">
-                Open image…
-                <input id="file" type="file" accept="image/*" hidden />
-              </label>
-              <select id="sample" aria-label="Sample image"></select>
+            <div class="segmented wide" id="layer-count" aria-label="Copper layers with art">
+              <button type="button" data-layers="1" class="active">1 layer</button>
+              <button type="button" data-layers="2">2 layers</button>
             </div>
-            <span id="source-name"></span>
+            <div class="tabs wide" id="side-tabs" hidden>
+              <button type="button" data-side="top" class="active">Top side</button>
+              <button type="button" data-side="bottom">Bottom side</button>
+            </div>
           </section>
-          <div id="controls-image"></div>
+          <!-- one panel per board side (image input + its settings), built in main.js -->
+          <div id="side-panels"></div>
         </aside>
         <main class="image-stage drop-target">
           <div class="panels">
             <figure>
-              <figcaption>Original</figcaption>
-              <div class="frame"><img id="original" alt="" /></div>
+              <figcaption id="original-caption">Original</figcaption>
+              <div class="frame"><img id="original" alt="" /><p class="placeholder" hidden>Open an image for this side</p></div>
             </figure>
             <figure>
               <figcaption>Tone layers</figcaption>
-              <div class="frame"><canvas id="thumb"></canvas></div>
+              <div class="frame"><canvas id="thumb"></canvas><p class="placeholder" hidden>No tones yet</p></div>
             </figure>
           </div>
           <div class="image-footer">
@@ -72,6 +73,10 @@
             <div class="tabs" role="tablist">
               <button class="tab active" type="button" data-tab="2d">2D</button>
               <button class="tab" type="button" data-tab="3d">3D</button>
+            </div>
+            <div class="segmented" id="board-side" hidden>
+              <button type="button" data-side="top" class="active">Top</button>
+              <button type="button" data-side="bottom">Bottom</button>
             </div>
             <div class="segmented" id="mode">
               <button type="button" data-mode="real" class="active">Realistic</button>

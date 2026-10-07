@@ -1,7 +1,7 @@
 // Board model → SVG string. Two modes:
 //  'real'   – what the manufactured board should look like (mask over copper, finish, holes, parts)
 //  'layers' – CAD-style view, each layer in its own colour (like KiCad)
-import { MASK_COLORS, FINISHES, FR4, MASK_OPACITY, COVERED_TINT, CAD } from '../board/colors.js';
+import { MASK_COLORS, FINISHES, FR4, MASK_OPACITY, COVERED_TINT, CAD, CAD_BOTTOM } from '../board/colors.js';
 import { componentBody } from './parts.js';
 import { strokeText, strokeWidthFor } from '../board/strokeFont.js';
 
@@ -75,11 +75,18 @@ function fabOutline(c) {
 const fills = (polysList, color) =>
   polysList.length ? `<path d="${polysList.map(polysD).join('')}" fill="${color}" fill-rule="evenodd"/>` : '';
 
+// Only the layers of one side are drawn (`side`: 'top' or 'bottom'); vias and holes go
+// through and appear on both. The bottom is mirrored by default, as seen from below
+// (`mirror: false` keeps board coordinates, for 3D textures).
 // `palette` overrides the realistic colours ({ substrate, copper, mask, maskOpacity, silk });
 // the 3D view uses it to paint metal and relief maps. `pixelSize` = [w, h] sizes the SVG
 // in pixels for rasterising.
-export function renderSVG(board, opts) {
+export function renderSVG(fullBoard, opts) {
   const { mode = 'real', layers = {}, finish = 'enig', maskColor = 'green', sourceHref, forExport = false, palette = {}, pixelSize } = opts;
+  const side = opts.side ?? 'top';
+  const mirror = opts.mirror ?? side === 'bottom';
+  const board = sideView(fullBoard, side);
+  const cad = side === 'bottom' ? { ...CAD, ...CAD_BOTTOM } : CAD;
   const show = (k) => layers[k] !== false;
   const W = board.width, H = board.height;
   const region = `maskUnits="userSpaceOnUse" x="-1" y="-1" width="${f(W + 2)}" height="${f(H + 2)}"`;
@@ -139,27 +146,29 @@ export function renderSVG(board, opts) {
   } else {
     if (show('edge')) body += `<path d="${outlineD}" fill="none" stroke="${CAD.edge}" stroke-width="0.15"/>`;
     if (show('copper')) {
-      body += `<g opacity="0.9">${fills(board.zones.map((z) => z.polys), CAD.copper)}</g>`;
-      body += strokes(board.tracks, CAD.copper, 0.9) + circles(board.vias, (v) => v.diameter / 2, CAD.copper);
-      body += `<g opacity="0.9">${rects(board.pads, CAD.copper)}</g>`;
+      body += `<g opacity="0.9">${fills(board.zones.map((z) => z.polys), cad.copper)}</g>`;
+      body += strokes(board.tracks, cad.copper, 0.9) + circles(board.vias, (v) => v.diameter / 2, cad.copper);
+      body += `<g opacity="0.9">${rects(board.pads, cad.copper)}</g>`;
     }
     if (show('mask')) {
       body +=
-        `<g opacity="0.55">${fills(open('poly').map((o) => o.polys), CAD.mask)}${strokes(open('track'), CAD.mask)}` +
-        `${circles(open('circle'), (c) => c.diameter / 2, CAD.mask)}${rects(open('rect'), CAD.mask)}</g>`;
+        `<g opacity="0.55">${fills(open('poly').map((o) => o.polys), cad.mask)}${strokes(open('track'), cad.mask)}` +
+        `${circles(open('circle'), (c) => c.diameter / 2, cad.mask)}${rects(open('rect'), cad.mask)}</g>`;
     }
-    if (show('silk')) body += silk(board.silk, CAD.silk);
+    if (show('silk')) body += silk(board.silk, cad.silk);
     if (show('drill')) body += circles(board.vias, (v) => v.drill / 2, CAD.drill);
     body += parts(board, show('parts') ? fabOutline : null, interactive);
   }
 
+  if (mirror) body = `<g transform="matrix(-1 0 0 1 ${f(W)} 0)">${body}`;
   if (show('shape') && board.shape.length) {
     body += `<path d="${polysD(board.shape)}" fill="none" stroke="${CAD.shape}" stroke-width="0.1" vector-effect="non-scaling-stroke" pointer-events="none"/>`;
   }
-  if (show('source') && sourceHref) {
+  if (show('source') && sourceHref && board.source) {
     const s = board.source;
     body += `<image href="${sourceHref}" x="${f(s.x)}" y="${f(s.y)}" width="${f(s.width)}" height="${f(s.height)}" opacity="0.4" preserveAspectRatio="none" pointer-events="none"/>`;
   }
+  if (mirror) body += '</g>';
 
   const size = pixelSize
     ? `width="${pixelSize[0]}" height="${pixelSize[1]}"`
@@ -172,4 +181,21 @@ export function renderSVG(board, opts) {
     body +
     `</svg>`
   );
+}
+
+// The parts of the board visible from one side.
+function sideView(board, side) {
+  const letter = side === 'bottom' ? 'B' : 'F';
+  const on = (o) => (o.layer ?? 'F.Cu')[0] === letter;
+  return {
+    ...board,
+    tracks: board.tracks.filter(on),
+    zones: (board.zones ?? []).filter(on),
+    pads: board.pads.filter(on),
+    components: board.components.filter((c) => (c.side ?? 'top') === side),
+    maskOpenings: board.maskOpenings.filter(on),
+    silk: board.silk.filter(on),
+    shape: board.shapes?.[side] ?? board.shape ?? [],
+    source: board.sources?.[side] ?? (side === 'top' ? board.source : null),
+  };
 }
