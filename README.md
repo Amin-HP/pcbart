@@ -1,0 +1,101 @@
+# PCB Art
+
+Turns an image into circuit-board artwork: traces, vias and solder mask that follow the
+shape in the picture. The output is a board model in millimetres, built so it can later
+be exported to KiCad and manufactured.
+
+## Run
+
+```sh
+npm install
+npm run dev        # http://localhost:5173
+npm run check      # headless clearance check over many boards (run after generator changes)
+```
+
+Working with Claude Code? Start with [CLAUDE.md](CLAUDE.md): architecture, the rules that keep
+boards manufacturable, how to verify changes, and the roadmap.
+
+The app has two steps:
+
+1. **Image & tones**: load an image (**Open image…**, drag and drop, or a sample) and set up
+   its tone layers, with the original and the tone map side by side.
+2. **Board**: traces, components, vias, board outline and finish, in 2D or 3D. Drag parts to
+   move them; double-click to rotate.
+
+**Save project** writes one `.pcbart.json` file with the image, every setting and moved
+parts; **Open project** (or dropping that file on the app) restores it exactly.
+
+The image is split into up to four **tone layers** (darkest first; *Auto thresholds* picks them from the
+histogram). Each tone gets a texture, and the texture decides which board layers it uses:
+
+| Texture | Layers |
+|---|---|
+| Traces · mask open | copper + mask opening (gold traces) |
+| Traces · under mask | copper under mask (a lighter shade of the mask colour) |
+| Copper area · mask open / under mask | solid copper zone |
+| Copper grid | crosshatched copper (one net) + mask opening |
+| Maze | branching traces on a grid, vias at dead ends, + mask opening |
+| Via rings / via field | rows of vias along the outline / a staggered via grid |
+| Silkscreen hatch / contours / halftone | white ink only |
+| Bare board window | mask opening with no copper (FR4 shows) |
+
+The **3D** tab shows the board with real thickness, drill holes and parts; exposed copper
+is metallic, everything else is mask. *Components* in the toolbar shows or hides the parts;
+*Place components* in the sidebar turns them off entirely.
+
+## Manufacturing
+
+**Export → Gerber** downloads a ZIP that PCB factories (JLCPCB, PCBWay, OSH Park…) accept:
+
+| File | Layer |
+|---|---|
+| `*-F_Cu.gtl` / `*-B_Cu.gbl` | top copper / bottom copper (via lands only) |
+| `*-F_Mask.gts` / `*-B_Mask.gbs` | top mask openings / bottom (fully covered) |
+| `*-F_Silkscreen.gto` | silkscreen; text is plotted with a built-in stroke font |
+| `*-F_Paste.gtp` | paste stencil for the part pads |
+| `*-Edge_Cuts.gm1` | board outline |
+| `*-PTH.drl` | plated holes (Excellon, metric) |
+
+Gerbers are RS-274X with X2 attributes, 4.6 mm format. Order a 2-layer, 1.6 mm board; choose
+ENIG for gold exposed copper and pick the mask colour you designed with.
+
+## How it works
+
+```
+image ─► grayscale + blur ─► tone thresholds ─► marching-squares outline per tone
+      ─► smoothing (open/close) ─► 0°/45°/90° snapping ─► tone regions
+      ─► component placement (keep-out boxes cut out of the shape, pin escape stubs/vias)
+      ─► inward offset rings, one trace pitch apart (contour-parallel fill)
+      ─► breaks + vias with keep-out ─► other tone textures ─► clearance repair ─► board model (mm)
+      ─► 2D SVG view (realistic / layers) · 3D view (Three.js) · SVG & JSON export
+```
+
+| Folder | What lives there |
+|---|---|
+| `src/image/` | loading, grayscale/blur/Otsu, marching squares |
+| `src/geom/` | Clipper wrapper, polyline maths, octilinear snapping |
+| `src/gen/` | the generator pipeline, fill styles, component placement, clearance repair |
+| `src/board/` | colours, footprint library and the [board model](src/board/model.md) |
+| `src/render/` | SVG renderer, part drawings, pan/zoom/drag viewer, 3D viewer |
+
+The generator never draws anything; renderers and exporters only read the board model.
+
+Every board keeps `clearance` between unconnected copper: rings are offset step by step and
+thin necks are opened, and a final repair pass cuts back any art trace that still comes too
+close to other copper. Component fan-out is never cut.
+
+In the viewer, drag a part to move it and double-click it to rotate; *Reset moved parts*
+puts them back.
+
+## Roadmap
+
+- [x] Image → contour-parallel traces with vias, 2D viewer, SVG export
+- [x] Tone layers with a texture per tone (exposed/covered traces, copper areas, copper grid, silkscreen hatch/contours/halftone, bare board)
+- [x] Maze, via-ring and via-field textures
+- [x] Two-step workflow (image & tones → board), save/open project
+- [x] Gerber + Excellon export
+- [ ] More fill styles (flow-following buses)
+- [x] Component footprints as obstacles (auto-placed, draggable, pin escape)
+- [x] 3D viewer (Three.js)
+- [ ] KiCad `.kicad_pcb` export (to edit and run KiCad's DRC)
+- [ ] Functional circuits routed in the art's style

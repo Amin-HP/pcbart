@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PCB Art</title>
+  </head>
+  <body>
+    <div id="app">
+      <header id="topbar">
+        <div class="brand">
+          <h1>PCB Art</h1>
+          <span id="project-name"></span>
+        </div>
+        <nav class="steps" aria-label="Steps">
+          <button type="button" data-step="image" class="active"><b>1</b> Image &amp; tones</button>
+          <button type="button" data-step="board"><b>2</b> Board</button>
+        </nav>
+        <div class="spacer"></div>
+        <div class="group">
+          <button id="open-project" class="btn" type="button">Open project</button>
+          <button id="save-project" class="btn" type="button">Save project</button>
+          <input id="project-file" type="file" accept=".json,application/json" hidden />
+        </div>
+        <div class="group export">
+          <span>Export</span>
+          <button id="export-gerber" class="btn primary" type="button" title="Gerber + drill files for a PCB factory (ZIP)">Gerber</button>
+          <button id="export-svg" class="btn" type="button" title="Board artwork at real size">SVG</button>
+          <button id="export-json" class="btn" type="button" title="Board model + parameters">JSON</button>
+        </div>
+      </header>
+
+      <section id="page-image" class="page">
+        <aside class="sidebar">
+          <section class="input">
+            <div class="input-row">
+              <label class="btn primary file">
+                Open image…
+                <input id="file" type="file" accept="image/*" hidden />
+              </label>
+              <select id="sample" aria-label="Sample image"></select>
+            </div>
+            <span id="source-name"></span>
+          </section>
+          <div id="controls-image"></div>
+        </aside>
+        <main class="image-stage drop-target">
+          <div class="panels">
+            <figure>
+              <figcaption>Original</figcaption>
+              <div class="frame"><img id="original" alt="" /></div>
+            </figure>
+            <figure>
+              <figcaption>Tone layers</figcaption>
+              <div class="frame"><canvas id="thumb"></canvas></div>
+            </figure>
+          </div>
+          <div class="image-footer">
+            <div id="tone-legend"></div>
+            <button id="to-board" class="btn primary" type="button">Continue to board →</button>
+          </div>
+          <div class="drop-hint">Drop image to load</div>
+        </main>
+      </section>
+
+      <section id="page-board" class="page" hidden>
+        <aside class="sidebar">
+          <div id="controls-board"></div>
+        </aside>
+        <main id="stage" class="drop-target">
+          <div id="toolbar">
+            <div class="tabs" role="tablist">
+              <button class="tab active" type="button" data-tab="2d">2D</button>
+              <button class="tab" type="button" data-tab="3d">3D</button>
+            </div>
+            <div class="segmented" id="mode">
+              <button type="button" data-mode="real" class="active">Realistic</button>
+              <button type="button" data-mode="layers">Layers</button>
+            </div>
+            <div id="layer-chips" class="chips"></div>
+            <div class="spacer"></div>
+            <button id="fit" class="btn" type="button">Fit</button>
+          </div>
+          <div id="viewer"></div>
+          <div id="viewer3d" hidden></div>
+          <div class="drop-hint">Drop image to load</div>
+        </main>
+      </section>
+
+      <footer id="status"></footer>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

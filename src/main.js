@@ -1,0 +1,427 @@
+import './style.css';
+import { SCHEMA, DEFAULTS, STYLES, fabWarnings } from './params.js';
+import { buildControls } from './ui/controls.js';
+import { loadImageFile, loadImageUrl, imageToDataUrl, rasterize } from './image/load.js';
+import { toGray, toneThresholds } from './image/raster.js';
+import { SAMPLES } from './samples.js';
+import { generate } from './gen/generate.js';
+import { renderSVG } from './render/svg2d.js';
+import { Viewer2D } from './render/viewer2d.js';
+import { fabricationFiles } from './export/gerber.js';
+import { zip } from './export/zip.js';
+import { download } from './export/download.js';
+
+const $ = (sel) => document.querySelector(sel);
+
+const state = { ...DEFAULTS };
+const view = {
+  step: 'image',
+  tab: '2d',
+  mode: 'real',
+  layers: { substrate: true, edge: true, copper: true, mask: true, silk: true, drill: true, parts: true, shape: false, source: false },
+};
+// Chip labels per view: realistic 2D, CAD layers, 3D.
+const LAYER_CHIPS = [
+  { key: 'substrate', real: 'Substrate' },
+  { key: 'edge', layers: 'Edge.Cuts' },
+  { key: 'copper', real: 'Copper', layers: 'F.Cu' },
+  { key: 'mask', real: 'Solder mask', layers: 'F.Mask' },
+  { key: 'silk', real: 'Silkscreen', layers: 'F.SilkS' },
+  { key: 'drill', real: 'Holes', layers: 'Drill' },
+  { key: 'parts', real: 'Components', layers: 'F.Fab', '3d': 'Components' },
+  { key: 'shape', real: 'Shape', layers: 'Shape' },
+  { key: 'source', real: 'Source image', layers: 'Source image' },
+];
+
+let image = null; // the original image (any CanvasImageSource)
+let imageUrl = null; // PNG data URL of it, saved in project files
+let projectName = 'pcb-art';
+let source = null; // pixels at the working resolution
+let result = null;
+let refit = true;
+let timer = 0;
+// Parts the user moved or rotated, by reference, in shape coordinates.
+let placement = {};
+let viewer3d = null; // created on first visit to the 3D tab
+let refit3d = true;
+
+const viewer = new Viewer2D($('#viewer'), {
+  onPartMove(ref, dx, dy) {
+    const c = findPart(ref);
+    if (c) setPlacement(c, c.x + dx, c.y + dy, c.rotation);
+  },
+  onPartRotate(ref) {
+    const c = findPart(ref);
+    if (c) setPlacement(c, c.x, c.y, (c.rotation + 90) % 360);
+  },
+});
+
+const findPart = (ref) => result?.board.components.find((c) => c.ref === ref);
+
+function setPlacement(c, x, y, rotation) {
+  const { offset } = result.board;
+  placement = { ...placement, [c.ref]: { footprint: c.footprint, x: x - offset.x, y: y - offset.y, rotation } };
+  schedule(0);
+}
+
+const roots = { image: $('#controls-image'), board: $('#controls-board') };
+const controls = buildControls((section) => roots[section.step], SCHEMA, state, (p) => {
+  if (p.key === 'resetPlacement') {
+    placement = {};
+    schedule(0);
+    return;
+  }
+  if (p.key === 'autoTones') {
+    autoTones();
+    schedule(0);
+    return;
+  }
+  if (p.reload) rasterizeSource();
+  // Finish-only changes don't need a new board, just a redraw.
+  if (['maskColor', 'finish'].includes(p.key)) draw();
+  else schedule();
+});
+
+// ---- input -------------------------------------------------------------
+
+// Loads an image from a data URL. The board is always generated from exactly the PNG
+// that a saved project stores (at most 2048 px, decoded the same way), so reopening a
+// project reproduces the board exactly. `options.stored` marks a URL that already is
+// that PNG; `options.keepTones` skips auto thresholds (a project's are saved).
+async function setImage(url, name, options = {}) {
+  const stored = options.stored ? url : imageToDataUrl(await loadImageUrl(url, name));
+  image = await loadImageUrl(stored, name);
+  imageUrl = stored;
+  placement = {};
+  projectName = slug(name);
+  $('#source-name').textContent = name;
+  $('#project-name').textContent = name;
+  $('#original').src = imageUrl;
+  rasterizeSource();
+  if (!options.keepTones) autoTones();
+  refit = refit3d = true;
+  schedule(0);
+}
+
+const slug = (s) => s.replace(/\.[a-z0-9]+$/i, '').replace(/\(sample\)/i, '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'pcb-art';
+
+function rasterizeSource() {
+  if (image) source = rasterize(image, state.workRes);
+}
+
+// Splits the image's histogram into the current number of tones.
+function autoTones() {
+  if (!source) return;
+  let gray = toGray(source.imageData);
+  if (state.invert) gray = gray.map((v) => 1 - v);
+  toneThresholds(gray, state.tones).forEach((t, i) => controls.set(`t${i + 1}`, Math.round(t * 100) / 100));
+}
+
+async function openFile(file) {
+  if (!file) return;
+  try {
+    await setImage((await loadImageFile(file)).src, file.name);
+    $('#sample').value = '';
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+
+$('#file').addEventListener('change', (e) => openFile(e.target.files[0]));
+
+const sampleSelect = $('#sample');
+sampleSelect.append(new Option('Samples…', ''));
+for (const [key, s] of Object.entries(SAMPLES)) sampleSelect.append(new Option(s.label, key));
+sampleSelect.addEventListener('change', () => {
+  const s = SAMPLES[sampleSelect.value];
+  if (!s) return;
+  for (const [k, v] of Object.entries(s.params ?? {})) controls.set(k, v);
+  setImage(s.make().toDataURL(), `${s.label} (sample)`);
+});
+
+for (const target of document.querySelectorAll('.drop-target')) {
+  target.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    target.classList.add('drop');
+  });
+  target.addEventListener('dragleave', (e) => {
+    if (!target.contains(e.relatedTarget)) target.classList.remove('drop');
+  });
+  target.addEventListener('drop', (e) => {
+    e.preventDefault();
+    target.classList.remove('drop');
+    const file = e.dataTransfer.files[0];
+    if (file?.name.endsWith('.json')) openProject(file);
+    else openFile(file);
+  });
+}
+
+// ---- project files -----------------------------------------------------
+
+function saveProject() {
+  if (!image) return;
+  const project = {
+    app: 'pcb-art',
+    version: 1,
+    savedAt: new Date().toISOString(),
+    name: $('#project-name').textContent,
+    params: state,
+    placement,
+    view: { mode: view.mode, layers: view.layers },
+    image: imageUrl,
+  };
+  download(`${projectName}.pcbart.json`, JSON.stringify(project), 'application/json');
+  setStatus(`Saved ${projectName}.pcbart.json`, false);
+}
+
+async function openProject(file) {
+  try {
+    const project = JSON.parse(await file.text());
+    if (project.app !== 'pcb-art' || !project.image) throw new Error(`${file.name} is not a PCB Art project`);
+    // Unknown keys are ignored and missing ones fall back to defaults, so older
+    // project files keep opening as parameters are added.
+    for (const key of Object.keys(DEFAULTS)) controls.set(key, project.params?.[key] ?? DEFAULTS[key]);
+    view.mode = project.view?.mode ?? 'real';
+    Object.assign(view.layers, project.view?.layers);
+    syncViewButtons();
+    await setImage(project.image, project.name || file.name, { stored: true, keepTones: true });
+    placement = project.placement ?? {};
+    sampleSelect.value = '';
+    schedule(0);
+  } catch (err) {
+    setStatus(`Could not open project: ${err.message}`, true);
+  }
+}
+
+$('#save-project').addEventListener('click', saveProject);
+$('#open-project').addEventListener('click', () => $('#project-file').click());
+$('#project-file').addEventListener('change', (e) => {
+  if (e.target.files[0]) openProject(e.target.files[0]);
+  e.target.value = '';
+});
+
+// ---- generate & draw ---------------------------------------------------
+
+function schedule(delay = 40) {
+  clearTimeout(timer);
+  timer = setTimeout(run, delay);
+}
+
+function run() {
+  if (!source) return;
+  try {
+    result = generate(source, state, placement);
+    drawTones();
+    draw();
+  } catch (err) {
+    console.error(err);
+    setStatus(`Generation failed: ${err.message}`, true);
+  }
+}
+
+function draw() {
+  if (!result) return;
+  if (view.step === 'board') {
+    if (view.tab === '3d') update3d();
+    else {
+      viewer.show(renderOptions(false), result.board, refit);
+      refit = false;
+    }
+  }
+  const { board, ms } = result;
+  const s = board.stats;
+  const warn = fabWarnings(state);
+  if (s.unplaced) warn.push(`${s.unplaced} part${s.unplaced > 1 ? 's' : ''} didn't fit`);
+  if (s.overlaps) warn.push(`${s.overlaps} overlapping part${s.overlaps > 1 ? 's' : ''}`);
+  setStatus(
+    `${board.width.toFixed(1)} × ${board.height.toFixed(1)} mm · ${s.components} parts · ${s.tracks} tracks · ` +
+      `${s.vias} vias · ${(s.copperLength / 1000).toFixed(2)} m of trace · ${ms.toFixed(0)} ms` +
+      (warn.length ? ` · ⚠ ${warn.join(', ')}` : ''),
+    false,
+  );
+}
+
+function renderOptions(forExport) {
+  return renderSVG(result.board, {
+    mode: view.mode,
+    layers: view.layers,
+    finish: state.finish,
+    maskColor: state.maskColor,
+    sourceHref: source?.href,
+    forExport,
+  });
+}
+
+async function update3d() {
+  if (!viewer3d) {
+    const { Viewer3D } = await import('./render/viewer3d.js');
+    viewer3d = new Viewer3D($('#viewer3d'));
+    viewer3d.setPartsVisible(view.layers.parts);
+  }
+  if (view.step !== 'board' || view.tab !== '3d' || !result) return;
+  viewer3d.start();
+  const refitNow = refit3d;
+  refit3d = false;
+  try {
+    await viewer3d.show(result.board, { finish: state.finish, maskColor: state.maskColor, refit: refitNow });
+  } catch (err) {
+    console.error(err);
+    setStatus(`3D view failed: ${err.message}`, true);
+  }
+}
+
+// Tone map: each pixel coloured by the texture of its tone, plus a legend with coverage.
+const TONE_COLORS = {
+  traces: [220, 179, 92],
+  'traces-masked': [74, 112, 190],
+  pour: [240, 202, 112],
+  'pour-masked': [96, 134, 206],
+  grid: [186, 146, 66],
+  maze: [205, 160, 70],
+  'via-rings': [232, 196, 120],
+  'via-field': [170, 140, 80],
+  'silk-hatch': [238, 238, 232],
+  'silk-contour': [214, 214, 208],
+  'silk-dots': [178, 178, 172],
+  bare: [201, 183, 125],
+  none: [44, 48, 56],
+};
+const BACKGROUND = [27, 30, 36];
+const STYLE_LABELS = Object.fromEntries(STYLES);
+
+function drawTones() {
+  const { width: w, height: h } = source;
+  const c = $('#thumb');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(w, h);
+  const { gray, tones } = result;
+  const counts = new Array(tones.length).fill(0);
+  for (let i = 0; i < gray.length; i++) {
+    const k = tones.findIndex((t) => gray[i] < t.threshold);
+    if (k >= 0) counts[k]++;
+    const [r, g, b] = k >= 0 ? TONE_COLORS[tones[k].style] : BACKGROUND;
+    const j = i * 4;
+    img.data[j] = r;
+    img.data[j + 1] = g;
+    img.data[j + 2] = b;
+    img.data[j + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+
+  $('#tone-legend').replaceChildren(
+    ...tones.map((t, k) => {
+      const item = document.createElement('div');
+      item.className = 'legend-item';
+      const swatch = document.createElement('i');
+      swatch.style.background = `rgb(${TONE_COLORS[t.style].join(',')})`;
+      const label = document.createElement('span');
+      label.textContent = `Tone ${t.index} · ${STYLE_LABELS[t.style]}`;
+      const pct = document.createElement('small');
+      pct.textContent = `${((100 * counts[k]) / gray.length).toFixed(0)}%`;
+      item.append(swatch, label, pct);
+      return item;
+    }),
+  );
+}
+
+function setStatus(text, isError) {
+  const el = $('#status');
+  el.textContent = text;
+  el.classList.toggle('error', isError);
+}
+
+// ---- steps, tabs and toolbar -------------------------------------------
+
+function setStep(step) {
+  view.step = step;
+  for (const b of document.querySelectorAll('.steps button')) b.classList.toggle('active', b.dataset.step === step);
+  $('#page-image').hidden = step !== 'image';
+  $('#page-board').hidden = step !== 'board';
+  if (step === 'board') {
+    refit = true; // the viewer was hidden, so fit it to its real size now
+    draw();
+  } else viewer3d?.stop();
+}
+
+for (const b of document.querySelectorAll('.steps button')) b.addEventListener('click', () => setStep(b.dataset.step));
+$('#to-board').addEventListener('click', () => setStep('board'));
+
+function buildChips() {
+  const root = $('#layer-chips');
+  root.innerHTML = '';
+  for (const chip of LAYER_CHIPS) {
+    const label = chip[view.tab === '3d' ? '3d' : view.mode];
+    if (!label) continue;
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'chip' + (view.layers[chip.key] ? ' on' : '');
+    b.dataset.layer = chip.key;
+    b.textContent = label;
+    b.addEventListener('click', () => {
+      view.layers[chip.key] = !view.layers[chip.key];
+      b.classList.toggle('on', view.layers[chip.key]);
+      if (chip.key === 'parts') viewer3d?.setPartsVisible(view.layers.parts);
+      if (view.tab === '2d') draw();
+    });
+    root.append(b);
+  }
+}
+
+function syncViewButtons() {
+  for (const o of document.querySelectorAll('#mode button')) o.classList.toggle('active', o.dataset.mode === view.mode);
+  $('#viewer').classList.toggle('cad', view.mode === 'layers');
+  buildChips();
+}
+
+for (const b of document.querySelectorAll('#mode button')) {
+  b.addEventListener('click', () => {
+    view.mode = b.dataset.mode;
+    syncViewButtons();
+    draw();
+  });
+}
+
+for (const b of document.querySelectorAll('.tabs button')) {
+  b.addEventListener('click', () => {
+    view.tab = b.dataset.tab;
+    for (const o of document.querySelectorAll('.tabs button')) o.classList.toggle('active', o === b);
+    const is3d = view.tab === '3d';
+    $('#viewer').hidden = is3d;
+    $('#viewer3d').hidden = !is3d;
+    $('#mode').hidden = is3d;
+    if (!is3d) {
+      viewer3d?.stop();
+      refit = true;
+    }
+    buildChips();
+    draw();
+  });
+}
+
+$('#fit').addEventListener('click', () => (view.tab === '3d' ? viewer3d?.fit() : viewer.fit()));
+
+// ---- export ------------------------------------------------------------
+
+$('#export-gerber').addEventListener('click', () => {
+  if (!result) return;
+  const files = fabricationFiles(result.board, projectName);
+  download(`${projectName}-gerbers.zip`, zip(files), 'application/zip');
+  const warn = fabWarnings(state);
+  setStatus(
+    `Exported ${Object.keys(files).length} files to ${projectName}-gerbers.zip` +
+      (warn.length ? ` · ⚠ check with your fab: ${warn.join(', ')}` : ' · ready to upload to a PCB fab'),
+    false,
+  );
+});
+$('#export-svg').addEventListener('click', () => {
+  if (result) download(`${projectName}.svg`, renderOptions(true), 'image/svg+xml');
+});
+$('#export-json').addEventListener('click', () => {
+  if (result) download(`${projectName}.board.json`, JSON.stringify({ params: state, placement, board: result.board }), 'application/json');
+});
+
+buildChips();
+sampleSelect.value = 'cat';
+setImage(SAMPLES.cat.make().toDataURL(), 'Cat (sample)');
