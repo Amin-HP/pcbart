@@ -11,7 +11,8 @@ import { bbox, polylineLength } from '../geom/polyline.js';
 import { contourRings, cutRings, anchorsNearRings } from './contourFill.js';
 import { placeComponents } from './components.js';
 import { repairClearance } from './repair.js';
-import { hatch, copperGrid, halftoneDots, silkContours, viaRings, viaField, maze } from './textures.js';
+import { hatch, copperGrid, halftoneDots, silkContours, viaRings, viaField, maze, crosshatch, stipple, isoLines, viaDensity } from './textures.js';
+import { shadeOf, quantizeWidth, splitByWidth } from './shading.js';
 import { CopperIndex } from './copperIndex.js';
 import { assignNets } from '../board/nets.js';
 import { mulberry32 } from '../util/rng.js';
@@ -140,7 +141,7 @@ export function generate(sources, p, sideParams, placement = {}) {
   const moveBox = ([x0, y0, x1, y1]) => [x0 + dx, y0 + dy, x1 + dx, y1 + dy];
   const sourceBox = (side) => side && { x: side.box[0] + dx, y: side.box[1] + dy, width: side.box[2] - side.box[0], height: side.box[3] - side.box[1] };
 
-  const movedTracks = tracks.map((t) => ({ ...t, pts: move(t.pts) }));
+  const movedTracks = applyShading(tracks).map((t) => ({ ...t, pts: move(t.pts) }));
   const movedVias = vias.map(movePt);
   const board = {
     units: 'mm',
@@ -198,7 +199,7 @@ export function generate(sources, p, sideParams, placement = {}) {
     copperLength: board.tracks.reduce((s, t) => s + polylineLength(t.pts, t.closed), 0),
   };
 
-  const sideInfo = (side) => side && { gray: side.gray, tones: side.tones, width: side.width, height: side.height };
+  const sideInfo = (side) => side && { gray: side.gray, tones: side.tones, width: side.width, height: side.height, darkest: side.darkest };
   return { board, sides: { top: sideInfo(top), bottom: sideInfo(bottom) }, ms: performance.now() - t0 };
 }
 
@@ -237,6 +238,7 @@ function sideRegions(src, q, centre) {
     tones,
     active,
     sample,
+    darkest: percentile(gray, 0.01),
     width: W,
     height: H,
     box: [ox, oy, ox + W * mmPerPx, oy + H * mmPerPx],
@@ -247,6 +249,41 @@ function sideRegions(src, q, centre) {
 }
 
 const centreOf = ([x0, y0, x1, y1]) => [(x0 + x1) / 2, (y0 + y1) / 2];
+
+// The grey level that a fraction q of the pixels are darker than (0…1).
+function percentile(gray, q) {
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < gray.length; i++) hist[Math.min(255, Math.max(0, Math.round(gray[i] * 255)))]++;
+  let need = q * gray.length;
+  for (let v = 0; v < 256; v++) if ((need -= hist[v]) <= 0) return v / 255;
+  return 1;
+}
+
+// A tone's line widths, light end → dark end; equal widths mean no shading. Projects
+// from before shading have neither and use `fallback` (the old single width).
+function toneWidths(q, i, fallback) {
+  const a = q[`wMin${i}`] ?? fallback, b = q[`wMax${i}`] ?? fallback;
+  return [Math.min(a, b), Math.max(a, b)];
+}
+
+// Thins tracks that carry a `widthAt` (thin where the image is light, thick where it is
+// dark). Runs last, after clearance repair: repair checked them at their full width, and
+// thinning only widens every gap. Pieces of one track share a net, so they may touch end
+// to end.
+function applyShading(list) {
+  const out = [];
+  let k = 0;
+  for (const { widthAt, ...t } of list) {
+    if (!widthAt) {
+      out.push(t);
+      continue;
+    }
+    const pieces = splitByWidth(t.pts, t.closed, widthAt);
+    const net = t.net ?? (pieces.length > 1 ? `ART_${t.layer[0]}S${++k}` : undefined);
+    for (const piece of pieces) out.push({ ...t, ...piece, ...(net && { net }) });
+  }
+  return out;
+}
 
 function followedShape(outline, top, bottom) {
   if (outline === 'rect') return null;
@@ -270,6 +307,13 @@ function textureSide(sideData, q, { side, holes = [], keepouts = [], anchors = [
     const region = holes.length ? difference(tone.region, holes) : tone.region;
     const shrunk = offset(region, -q.clearance / 2, 'miter', 4);
     let copper = allKeepouts.length ? difference(shrunk, allKeepouts) : shrunk;
+    const shade = shadeOf(sideData, tone);
+    // Traces and mazes: rings/cells are spaced for the widest trace, then each trace is
+    // thinned where the image is lighter.
+    const [wMin, wMax] = toneWidths(q, tone.index, q.traceWidth);
+    const tq = { ...q, traceWidth: wMax };
+    // Tracks get their shading as `widthAt`, applied after repair (applyShading).
+    const shading = wMin < wMax ? { widthAt: (x, y) => quantizeWidth(shade(x, y), wMin, wMax) } : {};
     switch (tone.style) {
       case 'traces':
       case 'traces-masked': {
@@ -279,15 +323,15 @@ function textureSide(sideData, q, { side, holes = [], keepouts = [], anchors = [
         let near = [];
         if (anchors.length) {
           const open = keepouts.length ? difference(shrunk, keepouts) : shrunk;
-          near = anchorsNearRings(contourRings(open, q), anchors, q.viaDiameter / 2);
+          near = anchorsNearRings(contourRings(open, tq), anchors, q.viaDiameter / 2);
           const far = anchors.filter((a) => !near.includes(a));
           const out = [...keepouts, ...viaDiscs(far, q.clearance)];
           copper = out.length ? difference(shrunk, out) : shrunk;
         }
         const viaArea = fromClip(offset(copper, -q.viaDiameter / 2, 'miter', 4));
-        const art = cutRings(contourRings(copper, q), q, rng, (x, y) => pointInPolys(x, y, viaArea) && viaOk(x, y), near);
+        const art = cutRings(contourRings(copper, tq), tq, rng, (x, y) => pointInPolys(x, y, viaArea) && viaOk(x, y), near);
         ringCount += art.ringCount;
-        for (const t of art.tracks) tracks.push({ ...t, layer: cu, exposed });
+        for (const t of art.tracks) tracks.push({ ...t, layer: cu, exposed, ...shading });
         for (const v of art.vias) vias.push({ ...v, art: true, exposed, side });
         break;
       }
@@ -303,8 +347,8 @@ function textureSide(sideData, q, { side, holes = [], keepouts = [], anchors = [
         break;
       }
       case 'maze': {
-        const m = maze(copper, q, rng, `ART_MAZE_${side}${tone.index}`, viaOk);
-        for (const t of m.tracks) tracks.push({ ...t, layer: cu, width: q.traceWidth, fixed: true, exposed: true });
+        const m = maze(copper, tq, rng, `ART_MAZE_${side}${tone.index}`, viaOk);
+        for (const t of m.tracks) tracks.push({ ...t, layer: cu, width: wMax, fixed: true, exposed: true, ...shading });
         for (const v of m.vias) vias.push(newVia(v, true));
         break;
       }
@@ -312,22 +356,42 @@ function textureSide(sideData, q, { side, holes = [], keepouts = [], anchors = [
       case 'via-field':
         for (const v of tone.style === 'via-rings' ? viaRings(copper, q, viaOk) : viaField(copper, q, viaOk)) vias.push(newVia(v, true));
         break;
-      case 'silk-hatch':
-        for (const pts of hatch(offset(region, -q.silkWidth, 'miter', 4), q.silkPitch, q.hatchAngle)) {
+      case 'via-density':
+        for (const v of viaDensity(copper, q, shade, viaOk)) vias.push(newVia(v, true));
+        break;
+      case 'silk-hatch': {
+        // Lines thicken where it is darker; never so thick that neighbours merge.
+        const [hMin, hMax0] = toneWidths(q, tone.index, q.silkWidth);
+        const hMax = Math.max(hMin, Math.min(hMax0, q.silkPitch - 0.1));
+        const widthAt = (x, y) => quantizeWidth(shade(x, y), hMin, hMax);
+        for (const line of hatch(offset(region, -hMax / 2, 'miter', 4), q.silkPitch, q.hatchAngle)) {
+          for (const piece of hMin < hMax ? splitByWidth(line, false, widthAt) : [{ pts: line, width: hMin }]) {
+            silk.push({ kind: 'line', layer: silkLayer, width: piece.width, pts: piece.pts, closed: false });
+          }
+        }
+        break;
+      }
+      case 'silk-crosshatch':
+        for (const piece of crosshatch(region, q, shade)) silk.push({ kind: 'line', layer: silkLayer, width: piece.width, pts: piece.pts, closed: false });
+        break;
+      case 'silk-stipple':
+        for (const d of stipple(region, q, shade, rng)) silk.push({ kind: 'dot', layer: silkLayer, ...d });
+        break;
+      case 'silk-iso': {
+        const dark = Math.max(tone.low, Math.min(sideData.darkest, tone.threshold - 0.02));
+        for (const pts of isoLines(sideData, offset(region, -q.silkWidth / 2, 'miter', 4), dark, tone.threshold, q.isoLevels ?? 8)) {
           silk.push({ kind: 'line', layer: silkLayer, width: q.silkWidth, pts, closed: false });
         }
         break;
+      }
       case 'silk-contour':
         for (const r of silkContours(offset(region, -q.silkWidth / 2, 'miter', 4), q)) {
           silk.push({ kind: 'line', layer: silkLayer, width: q.silkWidth, ...r });
         }
         break;
-      case 'silk-dots': {
-        const span = Math.max(0.01, tone.threshold - tone.low);
-        const shade = (x, y) => (tone.threshold - sideData.sample(x, y)) / span;
+      case 'silk-dots':
         for (const d of halftoneDots(region, q, shade)) silk.push({ kind: 'dot', layer: silkLayer, ...d });
         break;
-      }
       case 'bare':
         if (copper.length) windows.push({ layer: `${side}.Mask`, polys: fromClip(copper) });
         break;

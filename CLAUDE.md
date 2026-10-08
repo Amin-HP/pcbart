@@ -3,8 +3,10 @@
 A browser app that turns an image into circuit-board artwork and exports it for
 manufacturing. The owner's long-term plan:
 
-1. **Art board** (done): image(s) → traces, vias, mask, silkscreen, parts → Gerbers, with art
-   on one side or on both sides (one image per side).
+1. **Art board** (done): image → traces, vias, mask, silkscreen, parts → Gerbers. Textures
+   follow the image's shading (analog: darker = thicker traces, bigger/denser dots, more
+   hatch). The generator also does art on both sides, but the UI shows *2 layers* as
+   "coming soon" while the owner focuses on the first layer.
 2. **KiCad export** (done, not yet opened in a real KiCad): `.kicad_pcb` + `.kicad_pro` +
    `.kicad_dru`, so the board can be edited and checked with KiCad's DRC.
 3. **Functional art**: a schematic (e.g. LEDs + MCU) whose real nets are placed and routed
@@ -46,6 +48,7 @@ image ─► src/image      grayscale, blur, tone thresholds (k-means), marching
                          tone regions (darkest first) → octilinear shapes (geom/octilinear)
                          → outline choice + clipping → parts (top only, components.js)
                          → per-tone texture (textureSide) → clearance repair
+                         → shading of line widths (applyShading, shading.js)
       ─► board model    plain object in mm, see src/board/model.md; nets.js names every
                          piece of copper's net last
       ─► src/render     svg2d.js (2D, realistic + KiCad-style layers), parts.js (part
@@ -64,7 +67,8 @@ Key files:
 | `src/params.js` | every parameter, its UI control, which step it lives on, defaults, fab warnings; `SIDE_KEYS` = settings each board side has its own copy of |
 | `src/gen/generate.js` | pipeline; `tonesOf`, the per-tone `switch (tone.style)`, mask openings |
 | `src/gen/contourFill.js` | contour rings (`contourRings`) and cutting them into traces + vias (`cutRings`) |
-| `src/gen/textures.js` | hatch, copper grid, halftone, silk contours, via rings/field, maze |
+| `src/gen/textures.js` | hatch, crosshatch, copper grid, halftone, stipple, contour lines (outline rings and brightness levels), via rings/field/density, maze |
+| `src/gen/shading.js` | `shadeOf` (0 light … 1 dark inside a tone), `quantizeWidth`, `splitByWidth` (a line → pieces of different widths) |
 | `src/gen/components.js` | placement from the part list, pin escape (fan-out), keep-out boxes, `legacyPartList` |
 | `src/gen/repair.js` | final clearance repair pass |
 | `src/gen/copperIndex.js` | spatial index of one side's copper, used to place the other side's vias |
@@ -130,7 +134,15 @@ and its own copy of the image/tone/texture settings (`SIDE_KEYS`); everything el
 
 ### Tone layers
 
-The image is split into up to 4 tones (darkest first). Each tone's **texture** decides which
+The image is split into up to 4 tones (darkest first). With *Auto thresholds* (default)
+the thresholds are k-means splits of the histogram, recomputed when the image, tones,
+invert, mirror or resolution change; moving a threshold turns auto off for that side.
+Inside a tone, textures follow the shading (`shadeOf`: the tone's band stretched to the
+image's darkest grey). Line textures (`WIDTH_STYLES`: traces, traces-masked, maze,
+silk-hatch) have a width for light and for dark areas (`wMin{i}`/`wMax{i}`); equal widths
+mean no shading, which is how projects from before shading open (and keep their boards).
+In the sidebar each tone is a card (`type: 'card'` in params.js) with a swatch in its
+texture's `STYLE_COLORS`; the Textures section only shows settings a used texture needs. Each tone's **texture** decides which
 layers it uses: `traces`, `traces-masked`, `pour`, `pour-masked`, `grid`, `maze`,
 `via-rings`, `via-field`, `silk-hatch`, `silk-contour`, `silk-dots`, `bare`, `none`.
 
@@ -180,6 +192,12 @@ version produced shorts:
   ends the nearest ring at the via with a stub under the pad, and cuts every other ring
   around it as for its own vias. A linked via joins a top and a bottom trace into one net;
   if its bottom trace is exposed it gets a B.Mask opening too (`exposedB`).
+- **Shading runs after repair.** Trace and maze tracks are generated and repaired at the
+  tone's maximum width (rings spaced for it), carrying a `widthAt`; `applyShading` then
+  splits them into pieces of quantised width (0.05 mm steps). Thinning only widens gaps,
+  so clearance holds. Pieces of one track share a net (they touch end to end). Splitting
+  before repair broke this: repair skips same-net pairs, so a track's own pieces passing
+  each other across a pinch went unchecked.
 - `repairClearance` repeats its pass until nothing is cut: a trace may run near the via it
   ends at, and cutting it elsewhere can drop that end and leave a piece just short of the
   via (this happened with linked vias).

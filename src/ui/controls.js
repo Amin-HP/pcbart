@@ -21,20 +21,29 @@ const fmt = (v, step) => {
 export function buildControls(rootFor, schema, state, onChange) {
   const syncers = {};
   const conditional = []; // [row element, visibleIf]
+  const live = []; // functions that restyle rows from state (card swatches)
+  const sections = []; // [section element, its rows]: a section with no visible row hides
 
   for (const section of schema) {
     const body = el('div', { class: 'section-body' });
-    for (const p of section.params) {
-      const r = row(p);
-      if (p.visibleIf) conditional.push([r, p.visibleIf]);
-      body.append(r);
-    }
-    rootFor(section).append(el('details', { class: 'section', open: true }, el('summary', {}, section.title), body));
+    const rows = section.params.map(build);
+    body.append(...rows);
+    const sec = el('details', { class: 'section', open: true }, el('summary', {}, section.title), body);
+    sections.push([sec, rows.filter((r) => !r.classList.contains('note'))]);
+    rootFor(section).append(sec);
   }
   refresh();
 
+  function build(p) {
+    const r = row(p);
+    if (p.visibleIf) conditional.push([r, p.visibleIf]);
+    return r;
+  }
+
   function refresh() {
     for (const [r, visibleIf] of conditional) r.hidden = !visibleIf(state);
+    for (const fn of live) fn();
+    for (const [sec, rows] of sections) sec.hidden = rows.length > 0 && rows.every((r) => r.hidden);
   }
 
   function commit(p, value) {
@@ -69,12 +78,29 @@ export function buildControls(rootFor, schema, state, onChange) {
       return el('label', { class: 'row check' }, input, el('span', {}, p.label));
     }
     if (p.type === 'select') {
-      const input = el('select', {}, ...p.options.map(([v, l]) => el('option', { value: v }, l)));
+      // `groups` = [[group label, options]] shows the options under headings.
+      const options = p.groups ? p.groups.flatMap(([, o]) => o) : p.options;
+      const input = el(
+        'select',
+        {},
+        ...(p.groups
+          ? p.groups.map(([label, o]) => el('optgroup', { label }, ...o.map(([v, l]) => el('option', { value: v }, l))))
+          : options.map(([v, l]) => el('option', { value: v }, l))),
+      );
       syncers[p.key] = () => (input.value = state[p.key]);
       syncers[p.key]();
-      const numeric = typeof p.options[0][0] === 'number';
+      const numeric = typeof options[0][0] === 'number';
       input.addEventListener('change', () => commit(p, numeric ? Number(input.value) : input.value));
-      return el('label', { class: 'row select' }, el('span', {}, p.label), input);
+      return el('label', { class: 'row select' + (p.groups ? ' wide' : '') }, el('span', {}, p.label), input);
+    }
+    if (p.type === 'card') {
+      // A framed group (one tone): a colour swatch that follows state, then its rows.
+      const swatch = el('i', { class: 'swatch' });
+      live.push(() => {
+        const c = p.swatch?.(state);
+        swatch.style.background = c ? `rgb(${c.join(',')})` : 'transparent';
+      });
+      return el('div', { class: 'card' }, el('div', { class: 'card-head' }, swatch, el('span', {}, p.title)), ...p.params.map(build));
     }
     if (p.type === 'text') {
       const input = el('input', { type: 'text', spellcheck: 'false' });

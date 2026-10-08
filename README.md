@@ -40,14 +40,22 @@ histogram). Each tone gets a texture, and the texture decides which board layers
 
 | Texture | Layers |
 |---|---|
-| Traces · mask open | copper + mask opening (gold traces) |
-| Traces · under mask | copper under mask (a lighter shade of the mask colour) |
-| Copper area · mask open / under mask | solid copper zone |
+| Traces · mask open | copper + mask opening (gold traces), thicker where darker |
+| Traces · under mask | copper under mask (a lighter shade of the mask colour), thicker where darker |
+| Maze | branching traces on a grid, vias at dead ends, + mask opening; thicker where darker |
 | Copper grid | crosshatched copper (one net) + mask opening |
-| Maze | branching traces on a grid, vias at dead ends, + mask opening |
-| Via rings / via field | rows of vias along the outline / a staggered via grid |
-| Silkscreen hatch / contours / halftone | white ink only |
+| Copper area · mask open / under mask | solid copper zone |
+| Via density | vias, denser where darker (error diffusion) |
+| Via rings / via field | rows of vias along the outline / an even via grid |
+| Silkscreen hatch | lines, thicker where darker |
+| Silkscreen crosshatch | more line directions where darker |
+| Silkscreen halftone dots / stipple | bigger dots / more dots where darker |
+| Silkscreen contour lines / outline rings | lines of equal brightness (topographic) / rings along the outline |
 | Bare board window | mask opening with no copper (FR4 shows) |
+
+Thresholds are found automatically (*Auto thresholds*); each tone's card sets its
+texture and, for line textures, the width in light and in dark areas. Two-layer boards are
+coming soon.
 
 **Components** come from a part list you build in the board step: pick a footprint (QFN,
 TQFP, SOIC, SOT-23, crystal, 0603/0805 resistors and capacitors) and how many, with

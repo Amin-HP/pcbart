@@ -43,6 +43,13 @@ const IMAGES = {
     return 0.97;
   },
   cat: (x, y) => (cat(x, y) ? 0.08 : 0.94),
+  // A lit sphere and a soft glow: smooth gradients for the textures that follow shading.
+  ramp: (x, y) => {
+    const d = Math.hypot(x - 230, y - 190) / 150;
+    if (d < 1) return 0.05 + 0.55 * Math.hypot(x - 180, y - 140) / 260;
+    const g = Math.hypot(x - 230, y - 190) / 230;
+    return g < 1 ? 0.6 + 0.37 * g : 0.97;
+  },
   tones: (x, y) => {
     if (Math.hypot(x - 265, y - 200) < 38 || Math.hypot(x - 130, y - 140) < 28) return 0.08;
     if (cat(x, y)) return 0.5;
@@ -85,6 +92,9 @@ const CASES = [
   { image: 'tones', params: threeTones('maze', 'via-rings', 'via-field') },
   { image: 'tones', params: threeTones('traces', 'maze', 'via-rings') },
   { image: 'tones', params: threeTones('grid', 'pour', 'maze') },
+  { image: 'ramp', params: { tones: 3, t1: 0.35, t2: 0.62, t3: 0.9, style1: 'traces', style2: 'via-density', style3: 'silk-hatch', wMin1: 0.15, wMax1: 0.6, wMin3: 0.15, wMax3: 0.5 } },
+  { image: 'ramp', params: { tones: 3, t1: 0.35, t2: 0.62, t3: 0.9, style1: 'maze', style2: 'silk-crosshatch', style3: 'silk-stipple', wMin1: 0.2, wMax1: 0.5 } },
+  { image: 'ramp', params: { tones: 3, t1: 0.35, t2: 0.62, t3: 0.9, style1: 'traces-masked', style2: 'silk-iso', style3: 'silk-dots' } },
   { image: 'cat', params: { layers: 2 }, bottom: { image: 'badge', params: twoTones('traces', 'traces-masked') } },
   { image: 'tones', params: { layers: 2, outline: 'contour', ...threeTones('traces', 'maze', 'via-rings') }, bottom: { image: 'badge', params: twoTones('via-field', 'traces') } },
   { image: 'cat', params: { layers: 2, outline: 'contour-bottom' }, bottom: { image: 'badge', params: twoTones('maze', 'pour') } },
@@ -348,6 +358,7 @@ for (const size of SIZES) {
       ...checkOutline(board),
       ...checkKicad(board),
     ];
+    const widths = new Set(board.tracks.filter((t) => !board.pads.some((pd) => pd.net === t.net)).map((t) => t.width)).size;
     const styleOf = (q) => (q.tones >= 3 ? [q.style1, q.style2, q.style3] : q.tones === 2 ? [q.style1, q.style2] : [q.style1]).join('+');
     const styles = c.bottom ? `top ${styleOf(p)} / bottom ${styleOf(sides.bottom)}` : p.tones >= 3 ? styleOf(p) : `${c.image} defaults`;
     const extra = Object.keys(c.params)
@@ -357,6 +368,7 @@ for (const size of SIZES) {
     console.log(
       `${bad.length ? 'FAIL' : 'ok  '} ${String(size).padStart(3)} mm  ${board.layers}L ${(styles + ' ' + extra).padEnd(62)} ` +
         `${String(board.tracks.length).padStart(4)} tracks ${String(board.vias.length).padStart(5)} vias ${String(board.components.length).padStart(3)} parts  ${ms.toFixed(0)} ms` +
+        `  ${widths} width${widths === 1 ? '' : 's'}` +
         (board.layers === 2 ? `  ${board.stats.linkedVias} linked` : '') +
         (bad.length ? `\n      ${bad.length} violations, e.g. ${bad.slice(0, 3).join('; ')}` : ''),
     );

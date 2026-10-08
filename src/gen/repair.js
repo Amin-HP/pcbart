@@ -20,7 +20,6 @@ export function repairClearance(tracks, vias, pads, p) {
 
 function repairPass(tracks, vias, pads, p) {
   const c = p.clearance;
-  const gap = Math.max(p.gap, p.traceWidth + c);
   const T = tracks.map(prepare);
 
   // Which tracks end at each via (a trace running into its own via is not a violation).
@@ -94,7 +93,9 @@ function repairPass(tracks, vias, pads, p) {
       out.push(strip(t));
       continue;
     }
-    for (const pts of splitTrack(t, gap, p.minPiece)) out.push({ ...strip(t), pts, closed: false });
+    // Cut ends of round traces need their own width plus clearance between them (traces
+    // follow the shading, so widths differ).
+    for (const pts of splitTrack(t, Math.max(p.gap, t.width + c), p.minPiece)) out.push({ ...strip(t), pts, closed: false });
   }
 
   // Art vias need a trace that still runs into them.

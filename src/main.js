@@ -1,5 +1,5 @@
 import './style.css';
-import { SCHEMA, BOARD_DEFAULTS, SIDE_DEFAULTS, SIDE_KEYS, STYLES, fabWarnings } from './params.js';
+import { SCHEMA, BOARD_DEFAULTS, SIDE_DEFAULTS, SIDE_KEYS, STYLES, STYLE_COLORS, fabWarnings } from './params.js';
 import { buildControls } from './ui/controls.js';
 import { loadImageFile, loadImageUrl, imageToDataUrl, rasterize } from './image/load.js';
 import { toGray, toneThresholds } from './image/raster.js';
@@ -102,7 +102,10 @@ for (const name of SIDES) {
   const side = sides[name];
   side.ui = sidePanel(name);
   side.controls = buildControls(() => side.ui.controls, SCHEMA.filter((s) => s.step === 'image'), side.params, (p) => {
-    if (p.key === 'autoTones') autoTones(name);
+    // Auto thresholds follow the image: they are worked out again whenever what they are
+    // computed from changes. Moving a threshold by hand switches them off for this side.
+    if (/^t\d$/.test(p.key)) side.controls.set('autoThresholds', false);
+    else if (side.params.autoThresholds && ['autoThresholds', 'tones', 'invert', 'mirror', 'workRes'].includes(p.key)) autoTones(name);
     // Re-reading the image at a new resolution is slow too; it waits for Update.
     if (p.reload) side.stale = true;
     recordChange();
@@ -145,6 +148,7 @@ function sidePanel(name) {
 // ---- layers and sides in step 1 -----------------------------------------
 
 function setLayerCount(n) {
+  if (n !== 1) return; // two-layer boards are coming soon (the generator supports them)
   boardControls.set('layers', n);
   if (n === 1) view.imageSide = 'top';
   syncSideUi();
@@ -190,7 +194,7 @@ async function setImage(name, url, label, options = {}) {
     $('#project-name').textContent = label;
   }
   rasterizeSide(name);
-  if (!options.keepTones) autoTones(name);
+  if (sides[name].params.autoThresholds && !options.keepTones) autoTones(name);
   refit = refit3d = true;
   recordChange();
   regenerate();
@@ -282,9 +286,23 @@ async function openProject(file) {
     // list had random part counts; they get the list those counts made.
     const params = { ...project.params };
     if (!params.partList) params.partList = legacyPartList({ ...BOARD_DEFAULTS, ...params });
+    if (params.layers === 2) {
+      params.layers = 1;
+      setStatus('Two-layer boards are coming soon: this project opens with its top side only.', false);
+    }
     for (const key of Object.keys(BOARD_DEFAULTS)) boardControls.set(key, params[key] ?? BOARD_DEFAULTS[key]);
     for (const name of SIDES) {
-      for (const key of SIDE_KEYS) sides[name].controls.set(key, saved[name]?.params?.[key] ?? SIDE_DEFAULTS[key]);
+      const sideParams = { ...saved[name]?.params };
+      // Before shading, a tone's lines had one width (the board's trace width, or the
+      // silkscreen line for hatching) and thresholds were always the saved ones.
+      if (saved[name]?.params && !('wMin1' in sideParams)) {
+        for (let i = 1; i <= 4; i++) {
+          const w = sideParams[`style${i}`] === 'silk-hatch' ? sideParams.silkWidth ?? SIDE_DEFAULTS.silkWidth : params.traceWidth ?? BOARD_DEFAULTS.traceWidth;
+          sideParams[`wMin${i}`] = sideParams[`wMax${i}`] = w;
+        }
+        sideParams.autoThresholds = false;
+      }
+      for (const key of SIDE_KEYS) sides[name].controls.set(key, sideParams[key] ?? SIDE_DEFAULTS[key]);
     }
     view.mode = project.view?.mode ?? 'real';
     Object.assign(view.layers, project.view?.layers);
@@ -540,21 +558,6 @@ async function update3d() {
 
 // Tone map for the side shown in step 1: each pixel coloured by the texture of its tone,
 // plus a legend with coverage.
-const TONE_COLORS = {
-  traces: [220, 179, 92],
-  'traces-masked': [74, 112, 190],
-  pour: [240, 202, 112],
-  'pour-masked': [96, 134, 206],
-  grid: [186, 146, 66],
-  maze: [205, 160, 70],
-  'via-rings': [232, 196, 120],
-  'via-field': [170, 140, 80],
-  'silk-hatch': [238, 238, 232],
-  'silk-contour': [214, 214, 208],
-  'silk-dots': [178, 178, 172],
-  bare: [201, 183, 125],
-  none: [44, 48, 56],
-};
 const BACKGROUND = [12, 12, 12]; // tone-map background, matches the neutral UI
 const STYLE_LABELS = Object.fromEntries(STYLES);
 
@@ -578,16 +581,28 @@ function drawTones() {
     $('#tone-legend').replaceChildren();
     return;
   }
-  const { width: w, height: h, gray, tones } = info;
+  const { width: w, height: h, gray, tones, darkest } = info;
   c.width = w;
   c.height = h;
   const ctx = c.getContext('2d');
   const img = ctx.createImageData(w, h);
   const counts = new Array(tones.length).fill(0);
+  // Each tone in its texture's colour, brighter where it is darker inside the tone (the
+  // same shading the textures follow), so the map shows what will get thicker or denser.
+  const spans = tones.map((t) => {
+    const dark = Math.max(t.low, Math.min(darkest, t.threshold - 0.02));
+    return [dark, Math.max(0.02, t.threshold - dark)];
+  });
   for (let i = 0; i < gray.length; i++) {
     const k = tones.findIndex((t) => gray[i] < t.threshold);
     if (k >= 0) counts[k]++;
-    const [r, g, b] = k >= 0 ? TONE_COLORS[tones[k].style] : BACKGROUND;
+    let [r, g, b] = BACKGROUND;
+    if (k >= 0) {
+      const shade = Math.max(0, Math.min(1, (tones[k].threshold - gray[i]) / spans[k][1]));
+      const f = tones[k].style === 'none' ? 1 : 0.35 + 0.65 * shade;
+      const c = STYLE_COLORS[tones[k].style];
+      [r, g, b] = c.map((v, n) => BACKGROUND[n] + (v - BACKGROUND[n]) * f);
+    }
     const j = i * 4;
     img.data[j] = r;
     img.data[j + 1] = g;
@@ -601,7 +616,7 @@ function drawTones() {
       const item = document.createElement('div');
       item.className = 'legend-item';
       const swatch = document.createElement('i');
-      swatch.style.background = `rgb(${TONE_COLORS[t.style].join(',')})`;
+      swatch.style.background = `rgb(${STYLE_COLORS[t.style].join(',')})`;
       const label = document.createElement('span');
       label.textContent = `Tone ${t.index} · ${STYLE_LABELS[t.style]}`;
       const pct = document.createElement('small');

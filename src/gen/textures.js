@@ -1,9 +1,13 @@
 // Fill textures for tone regions that aren't contour traces: hatching (copper grid or
-// silkscreen), halftone silkscreen dots, silkscreen contour lines, via rings, via
-// fields and mazes. Regions come in as Clipper paths; output is in mm.
+// silkscreen), crosshatch, halftone dots, stipple, contour lines (outline rings and
+// brightness levels), via rings, via fields, via density and mazes. Regions come in as
+// Clipper paths; output is in mm. `shade(x, y)` (0 light … 1 dark inside the tone, see
+// shading.js) drives the textures that follow the image's shading.
 import { fromClip, offset, clipLines, pointInPolys, separatePieces } from '../geom/clip.js';
-import { bbox, cumulativeClosed, pointAtClosed } from '../geom/polyline.js';
+import { bbox, cumulativeClosed, pointAtClosed, simplifyClosedIndices } from '../geom/polyline.js';
+import { traceContours } from '../image/contours.js';
 import { contourRings } from './contourFill.js';
+import { splitByWidth } from './shading.js';
 
 // Parallel lines `pitch` apart at `angle` degrees, clipped to the region. Lines sit on a
 // global grid (not per region) so hatching lines up across separate islands.
@@ -70,6 +74,96 @@ export function silkContours(region, p) {
   const inner = offset(region, -0.05, 'miter', 4);
   const rings = contourRings(inner, { traceWidth: p.silkWidth, clearance: p.silkPitch - p.silkWidth, maxRings: 0 });
   return rings.filter((r) => r.pts.length >= 3).map((r) => ({ pts: r.pts, closed: true }));
+}
+
+// Hatch layers that build up with darkness, like pen shading: lines at `angle` from the
+// lightest level, then at +90°, then at +45° in the darkest parts. Returns silk lines.
+export function crosshatch(region, p, shade) {
+  const inner = offset(region, -p.silkWidth / 2, 'miter', 4);
+  const layers = [[p.hatchAngle, 0.12], [p.hatchAngle + 90, 0.45], [p.hatchAngle + 45, 0.75]];
+  const out = [];
+  for (const [angle, from] of layers) {
+    for (const line of hatch(inner, p.silkPitch, angle)) {
+      for (const piece of splitByWidth(line, false, (x, y) => (shade(x, y) >= from ? p.silkWidth : 0), { minRun: p.silkPitch })) out.push(piece);
+    }
+  }
+  return out;
+}
+
+// Stipple: same-size dots scattered at random, more of them where it is darker. Dots
+// come from a jittered grid half the dot pitch apart, each kept with a chance equal to
+// the shade, and never overlapping.
+export function stipple(region, p, shade, rng) {
+  const r = Math.max(0.1, p.dotPitch * 0.18);
+  const inner = fromClip(offset(region, -r, 'miter', 4));
+  if (!inner.length) return [];
+  const [x0, y0, x1, y1] = boundsOf(inner);
+  const pitch = p.dotPitch * 0.5;
+  const placed = new NearGrid(2 * r + 0.08);
+  const dots = [];
+  for (let j = Math.floor(y0 / pitch); j * pitch <= y1; j++) {
+    for (let i = Math.floor(x0 / pitch); i * pitch <= x1; i++) {
+      const x = (i + rng()) * pitch, y = (j + rng()) * pitch;
+      if (rng() >= shade(x, y) || !pointInPolys(x, y, inner)) continue;
+      if (placed.tryAdd(x, y)) dots.push({ x, y, r });
+    }
+  }
+  return dots;
+}
+
+// Contour lines of the image itself: `levels` brightness levels between the tone's
+// light and dark ends, traced like a topographic map and clipped to the region. Lines
+// crowd together where the shading changes quickly. `img` = { gray, width, height, box }.
+export function isoLines(img, region, lo, hi, levels) {
+  const { gray, width: W, height: H, box } = img;
+  const k = (box[2] - box[0]) / W;
+  const lines = [];
+  for (let n = 1; n <= levels; n++) {
+    const level = hi - ((hi - lo) * n) / (levels + 1);
+    for (const loop of traceContours(gray, W, H, level, false)) {
+      if (loop.length < 3) continue;
+      // Marching squares gives a point per pixel edge; thin to ~1/4 pixel accuracy.
+      const kept = simplifyClosedIndices(loop, 0.25).map((i) => loop[i]);
+      if (kept.length < 3) continue;
+      const pts = kept.map(([x, y]) => [box[0] + x * k, box[1] + y * k]);
+      lines.push([...pts, pts[0]]);
+    }
+  }
+  return clipLines(lines, region);
+}
+
+// Vias whose density follows the shading: a square grid one via pitch apart (so vias keep
+// clearance), with Floyd–Steinberg error diffusion deciding which grid points get a via.
+// Dark areas fill up, light areas get a sparse, even scatter.
+export function viaDensity(copper, p, shade, viaOk = () => true) {
+  const pitch = (p.viaDiameter + p.clearance) * p.viaSpacing;
+  const inner = fromClip(offset(copper, -p.viaDiameter / 2, 'miter', 4));
+  if (!inner.length) return [];
+  const [x0, y0, x1, y1] = boundsOf(inner);
+  const i0 = Math.floor(x0 / pitch), i1 = Math.ceil(x1 / pitch);
+  const cols = i1 - i0 + 1;
+  let err = new Float64Array(cols + 2), next = new Float64Array(cols + 2);
+  const out = [];
+  for (let j = Math.floor(y0 / pitch), row = 0; j * pitch <= y1; j++, row++) {
+    const ltr = row % 2 === 0; // serpentine scan avoids drifting patterns
+    for (let c = 0; c < cols; c++) {
+      const col = ltr ? c : cols - 1 - c;
+      const x = (i0 + col) * pitch, y = j * pitch;
+      const inside = pointInPolys(x, y, inner);
+      const v = (inside ? shade(x, y) : 0) + err[col + 1];
+      const on = inside && v >= 0.5;
+      const e = inside ? v - (on ? 1 : 0) : 0;
+      const dir = ltr ? 1 : -1;
+      err[col + 1 + dir] += (e * 7) / 16;
+      next[col + 1 - dir] += (e * 3) / 16;
+      next[col + 1] += (e * 5) / 16;
+      next[col + 1 + dir] += e / 16;
+      if (on && viaOk(x, y)) out.push({ x, y });
+    }
+    [err, next] = [next, err];
+    next.fill(0);
+  }
+  return out;
 }
 
 // Rows of vias following the outline (like the edge of a halo). The copper region is

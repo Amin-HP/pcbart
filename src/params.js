@@ -7,28 +7,80 @@ const PART_GROUPS = [
   ['Resistors & capacitors', Object.keys(FOOTPRINTS).filter((k) => ['resistor', 'capacitor'].includes(FOOTPRINTS[k].kind))],
 ].map(([group, keys]) => [group, keys.map((k) => [k, FOOTPRINTS[k].label])]);
 
-// Textures a tone can be drawn with, and the layers each one uses.
-export const STYLES = [
-  ['traces', 'Traces · mask open'],
-  ['traces-masked', 'Traces · under mask'],
-  ['pour', 'Copper area · mask open'],
-  ['pour-masked', 'Copper area · under mask'],
-  ['grid', 'Copper grid · mask open'],
-  ['maze', 'Maze · mask open'],
-  ['via-rings', 'Via rings'],
-  ['via-field', 'Via field'],
-  ['silk-hatch', 'Silkscreen hatch'],
-  ['silk-contour', 'Silkscreen contours'],
-  ['silk-dots', 'Silkscreen halftone'],
-  ['bare', 'Bare board window'],
-  ['none', 'Nothing'],
+// Textures a tone can be drawn with, grouped by the board layer they use. Most follow the
+// image's shading inside their tone (see gen/shading.js).
+export const STYLE_GROUPS = [
+  ['Copper', [
+    ['traces', 'Traces · mask open'],
+    ['traces-masked', 'Traces · under mask'],
+    ['maze', 'Maze · mask open'],
+    ['grid', 'Copper grid · mask open'],
+    ['pour', 'Copper area · mask open'],
+    ['pour-masked', 'Copper area · under mask'],
+  ]],
+  ['Vias', [
+    ['via-density', 'Via density'],
+    ['via-field', 'Via field (even)'],
+    ['via-rings', 'Via rings'],
+  ]],
+  ['Silkscreen', [
+    ['silk-hatch', 'Hatch'],
+    ['silk-crosshatch', 'Crosshatch'],
+    ['silk-dots', 'Halftone dots'],
+    ['silk-stipple', 'Stipple'],
+    ['silk-iso', 'Contour lines'],
+    ['silk-contour', 'Outline rings'],
+  ]],
+  ['Other', [
+    ['bare', 'Bare board window'],
+    ['none', 'Nothing'],
+  ]],
 ];
+export const STYLES = STYLE_GROUPS.flatMap(([group, options]) => options.map(([v, l]) => [v, group === 'Silkscreen' ? `Silkscreen ${l.toLowerCase()}` : l]));
 
-// Up to four tones, darkest first: a threshold and a texture for each.
-const toneParams = [1, 2, 3, 4].flatMap((i) => [
-  { key: `t${i}`, label: `Tone ${i} · darker than`, type: 'range', min: 0.02, max: 0.98, step: 0.01, visibleIf: (s) => s.tones >= i },
-  { key: `style${i}`, label: `Tone ${i} texture`, type: 'select', options: STYLES, visibleIf: (s) => s.tones >= i },
-]);
+// Tone-map colour of each texture (also the swatch on its tone card): gold for exposed
+// copper, blue for copper under mask, greys for silkscreen.
+export const STYLE_COLORS = {
+  traces: [220, 179, 92],
+  'traces-masked': [74, 112, 190],
+  pour: [240, 202, 112],
+  'pour-masked': [96, 134, 206],
+  grid: [186, 146, 66],
+  maze: [205, 160, 70],
+  'via-rings': [232, 196, 120],
+  'via-field': [170, 140, 80],
+  'via-density': [214, 168, 96],
+  'silk-hatch': [238, 238, 232],
+  'silk-crosshatch': [226, 226, 220],
+  'silk-contour': [214, 214, 208],
+  'silk-iso': [204, 204, 198],
+  'silk-dots': [178, 178, 172],
+  'silk-stipple': [192, 192, 186],
+  bare: [201, 183, 125],
+  none: [44, 48, 56],
+};
+
+// Textures drawn with lines whose width follows the shading (light → dark widths).
+export const WIDTH_STYLES = ['traces', 'traces-masked', 'maze', 'silk-hatch'];
+
+// Whether any tone in use has one of `styles`.
+const uses = (s, styles) => [1, 2, 3, 4].some((i) => i <= s.tones && styles.includes(s[`style${i}`]));
+
+// One card per tone, darkest first: its texture, where it starts, and (for line textures)
+// the line width in the lightest and darkest parts of the tone.
+const toneCards = [1, 2, 3, 4].map((i) => ({
+  type: 'card',
+  key: `tone${i}`,
+  title: `Tone ${i}`,
+  swatch: (s) => STYLE_COLORS[s[`style${i}`]],
+  visibleIf: (s) => s.tones >= i,
+  params: [
+    { key: `style${i}`, label: 'Texture', type: 'select', groups: STYLE_GROUPS },
+    { key: `t${i}`, label: 'Darker than', type: 'range', min: 0.02, max: 0.98, step: 0.01 },
+    { key: `wMin${i}`, label: 'Width · light areas', type: 'range', min: 0.1, max: 1.5, step: 0.05, unit: 'mm', visibleIf: (s) => WIDTH_STYLES.includes(s[`style${i}`]) },
+    { key: `wMax${i}`, label: 'Width · dark areas', type: 'range', min: 0.1, max: 1.5, step: 0.05, unit: 'mm', visibleIf: (s) => WIDTH_STYLES.includes(s[`style${i}`]) },
+  ],
+}));
 
 // `step` says which page a section lives on: 'image' (image & tones, one set of settings
 // per board side) or 'board' (shared by the whole board).
@@ -48,23 +100,25 @@ export const SCHEMA = [
     step: 'image',
     params: [
       { key: 'tones', label: 'Tones', type: 'range', min: 1, max: 4, step: 1 },
-      ...toneParams,
-      { key: 'autoTones', label: 'Auto thresholds', type: 'button' },
+      { key: 'autoThresholds', label: 'Auto thresholds', type: 'checkbox' },
+      ...toneCards,
     ],
   },
   {
     title: 'Textures',
     step: 'image',
     params: [
-      { key: 'silkWidth', label: 'Silkscreen line', type: 'range', min: 0.1, max: 0.6, step: 0.01, unit: 'mm' },
-      { key: 'silkPitch', label: 'Silkscreen spacing', type: 'range', min: 0.3, max: 3, step: 0.05, unit: 'mm' },
-      { key: 'hatchAngle', label: 'Hatch angle', type: 'select', options: [[45, '45°'], [135, '135°'], [0, '0°'], [90, '90°']] },
-      { key: 'dotPitch', label: 'Halftone dot spacing', type: 'range', min: 0.4, max: 3, step: 0.05, unit: 'mm' },
-      { key: 'gridPitch', label: 'Copper grid spacing', type: 'range', min: 0.5, max: 4, step: 0.05, unit: 'mm' },
-      { key: 'gridWidth', label: 'Copper grid line', type: 'range', min: 0.1, max: 0.8, step: 0.01, unit: 'mm' },
-      { key: 'mazeStraight', label: 'Maze straightness', type: 'range', min: 0, max: 1, step: 0.05 },
-      { key: 'mazeBreaks', label: 'Maze breaks', type: 'range', min: 0, max: 0.6, step: 0.01 },
-      { key: 'viaSpacing', label: 'Via ring / field spacing', type: 'range', min: 1, max: 4, step: 0.05, unit: '×' },
+      { type: 'note', text: 'Settings for the textures your tones use.' },
+      { key: 'silkWidth', label: 'Silkscreen line', type: 'range', min: 0.1, max: 0.6, step: 0.01, unit: 'mm', visibleIf: (s) => uses(s, ['silk-crosshatch', 'silk-iso', 'silk-contour']) },
+      { key: 'silkPitch', label: 'Line spacing', type: 'range', min: 0.3, max: 3, step: 0.05, unit: 'mm', visibleIf: (s) => uses(s, ['silk-hatch', 'silk-crosshatch', 'silk-contour']) },
+      { key: 'hatchAngle', label: 'Hatch angle', type: 'select', options: [[45, '45°'], [135, '135°'], [0, '0°'], [90, '90°']], visibleIf: (s) => uses(s, ['silk-hatch', 'silk-crosshatch']) },
+      { key: 'dotPitch', label: 'Dot spacing', type: 'range', min: 0.4, max: 3, step: 0.05, unit: 'mm', visibleIf: (s) => uses(s, ['silk-dots', 'silk-stipple']) },
+      { key: 'isoLevels', label: 'Contour levels', type: 'range', min: 2, max: 24, step: 1, visibleIf: (s) => uses(s, ['silk-iso']) },
+      { key: 'gridPitch', label: 'Copper grid spacing', type: 'range', min: 0.5, max: 4, step: 0.05, unit: 'mm', visibleIf: (s) => uses(s, ['grid']) },
+      { key: 'gridWidth', label: 'Copper grid line', type: 'range', min: 0.1, max: 0.8, step: 0.01, unit: 'mm', visibleIf: (s) => uses(s, ['grid']) },
+      { key: 'mazeStraight', label: 'Maze straightness', type: 'range', min: 0, max: 1, step: 0.05, visibleIf: (s) => uses(s, ['maze']) },
+      { key: 'mazeBreaks', label: 'Maze breaks', type: 'range', min: 0, max: 0.6, step: 0.01, visibleIf: (s) => uses(s, ['maze']) },
+      { key: 'viaSpacing', label: 'Via spacing', type: 'range', min: 1, max: 4, step: 0.05, unit: '×', visibleIf: (s) => uses(s, ['via-rings', 'via-field', 'via-density']) },
     ],
   },
   {
@@ -82,7 +136,6 @@ export const SCHEMA = [
     title: 'Traces',
     step: 'board',
     params: [
-      { key: 'traceWidth', label: 'Trace width', type: 'range', min: 0.1, max: 1.5, step: 0.01, unit: 'mm' },
       { key: 'clearance', label: 'Clearance', type: 'range', min: 0.1, max: 1.5, step: 0.01, unit: 'mm' },
       { key: 'maxRings', label: 'Max rings (0 = fill)', type: 'range', min: 0, max: 100, step: 1 },
       { key: 'segmentLength', label: 'Segment length', type: 'range', min: 2, max: 150, step: 1, unit: 'mm' },
@@ -100,6 +153,7 @@ export const SCHEMA = [
       { key: 'partRings', label: 'Rings around each part', type: 'range', min: 0, max: 8, step: 1 },
       { key: 'fanout', label: 'Pin escape', type: 'select', options: [['vias', 'Stubs + vias'], ['stubs', 'Stubs only'], ['none', 'None']] },
       { key: 'escape', label: 'Escape length', type: 'range', min: 0.2, max: 3, step: 0.05, unit: 'mm' },
+      { key: 'traceWidth', label: 'Pin escape width', type: 'range', min: 0.1, max: 1.5, step: 0.01, unit: 'mm' },
       { key: 'showRefs', label: 'Reference labels (U1, R1…)', type: 'checkbox' },
       { type: 'note', text: 'Drag a part to move it · double-click to rotate' },
       { key: 'resetPlacement', label: 'Reset moved parts', type: 'button' },
@@ -123,9 +177,8 @@ export const SCHEMA = [
         key: 'outline',
         label: 'Outline',
         type: 'select',
-        options: [['rect', 'Rectangle'], ['contour', 'Follow top shape'], ['contour-bottom', 'Follow bottom shape'], ['contour-union', 'Follow both (union)']],
+        options: [['rect', 'Rectangle'], ['contour', 'Follow the art']],
       },
-      { type: 'note', text: 'Bottom and union need two layers; with one layer they follow the top.' },
       { key: 'margin', label: 'Margin', type: 'range', min: 0.5, max: 30, step: 0.5, unit: 'mm' },
       { key: 'cornerRadius', label: 'Corner radius', type: 'range', min: 0, max: 20, step: 0.5, unit: 'mm' },
       { key: 'label', label: 'Silkscreen label', type: 'text' },
@@ -160,6 +213,7 @@ export const DEFAULTS = {
   invert: false,
   mirror: false,
   tones: 2,
+  autoThresholds: true,
   t1: 0.35,
   style1: 'traces',
   t2: 0.65,
@@ -168,6 +222,15 @@ export const DEFAULTS = {
   style3: 'silk-hatch',
   t4: 0.92,
   style4: 'silk-dots',
+  wMin1: 0.15,
+  wMax1: 0.45,
+  wMin2: 0.15,
+  wMax2: 0.45,
+  wMin3: 0.15,
+  wMax3: 0.45,
+  wMin4: 0.15,
+  wMax4: 0.45,
+  isoLevels: 8,
   silkWidth: 0.15,
   silkPitch: 0.6,
   hatchAngle: 45,
@@ -220,18 +283,20 @@ export const DEFAULTS = {
 // per-side settings in use.
 export function fabWarnings(p, sides = []) {
   const w = [];
-  if (p.traceWidth < 0.127) w.push('trace width below 0.127 mm');
+  const widthsOf = (styles) => sides.flatMap((q) => [1, 2, 3, 4].filter((i) => i <= q.tones && styles.includes(q[`style${i}`])).map((i) => Math.min(q[`wMin${i}`], q[`wMax${i}`])));
+  if (p.traceWidth < 0.127 || widthsOf(['traces', 'traces-masked', 'maze']).some((v) => v < 0.127)) w.push('trace width below 0.127 mm');
   if (p.clearance < 0.127) w.push('clearance below 0.127 mm');
   if (p.viaDrill < 0.3) w.push('via drill below 0.3 mm');
   if ((p.viaDiameter - p.viaDrill) / 2 < 0.125) w.push('via annular ring below 0.125 mm');
-  if (sides.some((q) => q.silkWidth < 0.15)) w.push('silkscreen line below 0.15 mm');
+  if (sides.some((q) => q.silkWidth < 0.15) || widthsOf(['silk-hatch']).some((v) => v < 0.15)) w.push('silkscreen line below 0.15 mm');
   return w;
 }
 
 // Settings that belong to one side of the board (its image, tones and textures). Each
 // side keeps its own copy; everything else in DEFAULTS is shared.
+const flat = (params) => params.flatMap((q) => (q.type === 'card' ? flat(q.params) : [q]));
 export const SIDE_KEYS = SCHEMA.filter((sec) => sec.step === 'image')
-  .flatMap((sec) => sec.params.map((q) => q.key))
+  .flatMap((sec) => flat(sec.params).map((q) => q.key))
   .filter((k) => k in DEFAULTS);
 export const SIDE_DEFAULTS = Object.fromEntries(SIDE_KEYS.map((k) => [k, DEFAULTS[k]]));
 export const BOARD_DEFAULTS = Object.fromEntries(Object.entries(DEFAULTS).filter(([k]) => !SIDE_KEYS.includes(k)));
