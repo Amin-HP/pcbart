@@ -11,6 +11,13 @@ export function toGray({ data, width, height }) {
   return out;
 }
 
+// The grey levels of the pixels you can see: transparent ones are not part of the picture,
+// and counted as white they would pull the tone thresholds towards white.
+export function opaquePixels(gray, alpha) {
+  if (!alpha) return gray;
+  return gray.filter((_, i) => alpha[i] >= 128);
+}
+
 // Three box-blur passes approximate a gaussian with sigma ≈ radius.
 export function blur(src, w, h, radius) {
   const r = Math.round(radius);

@@ -2,14 +2,19 @@
 // across board sizes, tone textures and outline modes, and verifies (a small DRC):
 //  - copper on different nets keeps the clearance on each layer,
 //  - every piece of copper has a net, and each net is one connected piece,
-//  - everything stays inside the board outline,
-//  - the KiCad export parses and matches the board model.
+//  - everything stays inside the board outline, copper at least EDGE_CLEARANCE from it,
+//  - a PNG's transparency outline keeps the image's sharp corners,
+//  - the KiCad export parses and matches the board model,
+//  - a batch ZIP comes back with every original file untouched and a model per image.
 // Exits with code 1 if any board has a violation.
 //
 //   npm run check
 import { generate } from '../src/gen/generate.js';
-import { DEFAULTS, SIDE_KEYS } from '../src/params.js';
+import { DEFAULTS, SIDE_KEYS, EDGE_CLEARANCE } from '../src/params.js';
 import { kicadFiles } from '../src/export/kicad.js';
+import { zip } from '../src/export/zip.js';
+import { unzip } from '../src/export/unzip.js';
+import { readBatch, outputFiles, parseCsv } from '../src/batch.js';
 
 // ---- synthetic images ------------------------------------------------------
 
@@ -35,6 +40,8 @@ const cat = (x, y) =>
 
 // Black cat on white, a three-level version (dark core, mid body, light halo), and a
 // round badge for the bottom side of two-layer boards (a different shape on purpose).
+// `logo` is the cat on a PNG-style transparent background: an opaque card with square
+// corners, a round hole and a slanted notch (see OPACITY).
 const IMAGES = {
   badge: (x, y) => {
     const d = Math.hypot(x - 256, y - 192);
@@ -58,17 +65,35 @@ const IMAGES = {
   },
 };
 
-function source(level) {
+IMAGES.logo = IMAGES.cat;
+const CARD = [60, 40, 452, 344]; // the logo's opaque card, in pixel edges
+const OPACITY = {
+  logo: (x, y) =>
+    x > CARD[0] && x < CARD[2] && y > CARD[1] && y < CARD[3] &&
+    Math.hypot(x - 380, y - 110) > 35 && !triangle(x, y, [200, 345], [256, 280], [312, 345]),
+};
+
+// Pixels as the browser's rasterize() gives them: flattened onto white, plus `alpha`
+// (anti-aliased, 4 × 4 samples per pixel) when the image has an opacity function.
+function source(level, opaque) {
   const data = new Uint8ClampedArray(W * H * 4);
+  const alpha = opaque ? new Uint8ClampedArray(W * H) : null;
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
-      const v = Math.round(level(x + 0.5, y + 0.5) * 255);
+      let a = 1;
+      if (opaque) {
+        let n = 0;
+        for (let s = 0; s < 16; s++) n += opaque(x + ((s % 4) + 0.5) / 4, y + (Math.floor(s / 4) + 0.5) / 4) ? 1 : 0;
+        a = n / 16;
+        alpha[y * W + x] = Math.round(a * 255);
+      }
+      const v = Math.round((a * level(x + 0.5, y + 0.5) + (1 - a)) * 255);
       const i = (y * W + x) * 4;
       data[i] = data[i + 1] = data[i + 2] = v;
       data[i + 3] = 255;
     }
   }
-  return { imageData: { data, width: W, height: H }, width: W, height: H };
+  return { imageData: { data, width: W, height: H }, alpha, width: W, height: H };
 }
 
 // ---- cases ---------------------------------------------------------------------
@@ -95,6 +120,8 @@ const CASES = [
   { image: 'ramp', params: { tones: 3, t1: 0.35, t2: 0.62, t3: 0.9, style1: 'traces', style2: 'via-density', style3: 'silk-hatch', wMin1: 0.15, wMax1: 0.6, wMin3: 0.15, wMax3: 0.5 } },
   { image: 'ramp', params: { tones: 3, t1: 0.35, t2: 0.62, t3: 0.9, style1: 'maze', style2: 'silk-crosshatch', style3: 'silk-stipple', wMin1: 0.2, wMax1: 0.5 } },
   { image: 'ramp', params: { tones: 3, t1: 0.35, t2: 0.62, t3: 0.9, style1: 'traces-masked', style2: 'silk-iso', style3: 'silk-dots' } },
+  { image: 'logo', params: { outline: 'alpha' } },
+  { image: 'logo', params: { outline: 'alpha', inset: 1.5, tones: 2, t1: 0.3, t2: 0.97, style1: 'traces', style2: 'pour-masked' } },
   { image: 'cat', params: { layers: 2 }, bottom: { image: 'badge', params: twoTones('traces', 'traces-masked') } },
   { image: 'tones', params: { layers: 2, outline: 'contour', ...threeTones('traces', 'maze', 'via-rings') }, bottom: { image: 'badge', params: twoTones('via-field', 'traces') } },
   { image: 'cat', params: { layers: 2, outline: 'contour-bottom' }, bottom: { image: 'badge', params: twoTones('maze', 'pour') } },
@@ -338,10 +365,89 @@ function checkOutline(board) {
   return bad;
 }
 
+// Copper keeps EDGE_CLEARANCE from every outline edge (cut-outs included).
+function checkEdge(board) {
+  const edges = board.outline.flatMap((poly) => poly.map((a, i) => ({ a, b: poly[(i + 1) % poly.length], r: 0 })));
+  const reach = EDGE_CLEARANCE + 1;
+  const near = (it) => edges.filter((e) =>
+    Math.max(e.a[0], e.b[0]) > Math.min(it.a[0], it.b[0]) - reach && Math.min(e.a[0], e.b[0]) < Math.max(it.a[0], it.b[0]) + reach &&
+    Math.max(e.a[1], e.b[1]) > Math.min(it.a[1], it.b[1]) - reach && Math.min(e.a[1], e.b[1]) < Math.max(it.a[1], it.b[1]) + reach);
+  const bad = [];
+  for (const side of board.layers === 2 ? ['F', 'B'] : ['F']) {
+    const { items, pads } = copperItems(board, side);
+    for (const it of items) {
+      for (const e of near(it)) {
+        const d = segSeg(it.a, it.b, e.a, e.b) - it.r;
+        if (d < EDGE_CLEARANCE - eps) bad.push(`${side} ${it.kind} ${d.toFixed(3)} mm from the edge at ${it.a.map((v) => v.toFixed(2))}`);
+      }
+    }
+    for (const pd of pads) {
+      for (const e of edges) {
+        const d = padDist(pd, e);
+        if (d < EDGE_CLEARANCE - eps) bad.push(`pad ${pd.ref}.${pd.num} ${d.toFixed(3)} mm from the edge`);
+      }
+    }
+  }
+  return bad;
+}
+
+// A transparency outline keeps the opaque card's square corners: an outline vertex sits on
+// each (within Clipper's rounding).
+function checkCorners(board, mmPerPx) {
+  const [x0, y0, x1, y1] = CARD.map((v) => v * mmPerPx);
+  const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => [x + board.offset.x, y + board.offset.y]);
+  const verts = board.outline.flat();
+  return corners
+    .filter(([x, y]) => !verts.some((q) => Math.hypot(q[0] - x, q[1] - y) < 0.005))
+    .map(([x, y]) => `outline corner ${x.toFixed(2)},${y.toFixed(2)} is not sharp`);
+}
+
+// ---- batch ZIP -----------------------------------------------------------------
+
+async function checkBatch() {
+  const bad = [];
+  const expect = (ok, what) => ok || bad.push(what);
+  const bytes = (...v) => Uint8Array.from(v);
+  const csv = '﻿"id","file","piece","width cm"\r\n"B-1","B-1__x6+6flip.png","Wall, ""left""","16.4"\r\n"A-2","A-2__x6.png","Floor","2.5"\r\n"C","gone.png","","1"\r\n';
+  const input = {
+    'A-2__x6.png': bytes(1, 2, 3),
+    'B-1__x6+6flip.png': bytes(4, 5),
+    'extra.png': bytes(6),
+    'parts.csv': csv,
+    'README.txt': 'read me',
+    '.DS_Store': bytes(0),
+    '__MACOSX/._A-2__x6.png': bytes(0),
+    'A-2__x6.glb': bytes(9), // from an earlier run
+  };
+  const batch = await readBatch(zip(input).buffer);
+  expect(batch.panels.map((p) => p.file).join() === 'B-1__x6+6flip.png,A-2__x6.png,extra.png', `panel order ${batch.panels.map((p) => p.file)}`);
+  const [b1, a2, extra] = batch.panels;
+  expect(b1.id === 'B-1' && b1.piece === 'Wall, "left"' && b1.widthMm === 164, `CSV row ${JSON.stringify([b1.id, b1.piece, b1.widthMm])}`);
+  expect(extra.id === 'extra' && extra.widthMm === null, 'an image the CSV does not list');
+  expect(batch.missing.join() === 'gone.png', `missing ${batch.missing}`);
+  expect(!batch.entries.some((e) => /DS_Store|__MACOSX/.test(e.name)), 'junk files kept');
+
+  const models = new Map([[b1.path, bytes(7)], [a2.path, bytes(8)]]);
+  const out = await unzip(zip(outputFiles(batch.entries, models)).buffer);
+  const got = Object.fromEntries(out.map((e) => [e.name, e.bytes]));
+  const same = (a, b) => a && b && a.length === b.length && a.every((v, i) => v === b[i]);
+  const enc = new TextEncoder();
+  for (const name of ['A-2__x6.png', 'B-1__x6+6flip.png', 'extra.png', 'parts.csv', 'README.txt']) {
+    const want = typeof input[name] === 'string' ? enc.encode(input[name]) : input[name];
+    expect(same(got[name], want), `${name} changed in the result`);
+  }
+  expect(same(got['B-1__x6+6flip.glb'], bytes(7)), 'model named after its image');
+  expect(same(got['A-2__x6.glb'], bytes(8)), 'an old model is replaced');
+  expect(out.length === 7, `${out.length} files in the result`);
+  expect(parseCsv('a,"b\nc"\n\n1,2').length === 2, 'CSV with a line break in a cell');
+  await readBatch(zip({ 'a.txt': 'no images' }).buffer).then(() => bad.push('a ZIP without images was accepted'), () => {});
+  return bad;
+}
+
 // ---- run -------------------------------------------------------------------------
 
 let failed = 0;
-const images = Object.fromEntries(Object.entries(IMAGES).map(([k, f]) => [k, source(f)]));
+const images = Object.fromEntries(Object.entries(IMAGES).map(([k, f]) => [k, source(f, OPACITY[k])]));
 const pick = (o, keep) => Object.fromEntries(Object.entries(o).filter(([k]) => SIDE_KEYS.includes(k) === keep));
 for (const size of SIZES) {
   for (const c of CASES) {
@@ -356,6 +462,8 @@ for (const size of SIZES) {
       ...(board.layers === 2 ? checkClearance(board, p.clearance, 'B') : []),
       ...checkNets(board),
       ...checkOutline(board),
+      ...checkEdge(board),
+      ...(p.outline === 'alpha' ? checkCorners(board, size / W) : []),
       ...checkKicad(board),
     ];
     const widths = new Set(board.tracks.filter((t) => !board.pads.some((pd) => pd.net === t.net)).map((t) => t.width)).size;
@@ -375,5 +483,8 @@ for (const size of SIZES) {
     if (bad.length) failed++;
   }
 }
-console.log(failed ? `\n${failed} board(s) with violations` : '\nAll boards keep clearance, have connected nets, stay inside their outline and export to KiCad.');
+const batchBad = await checkBatch();
+console.log(`${batchBad.length ? 'FAIL' : 'ok  '} batch ZIP round trip${batchBad.length ? `: ${batchBad.join('; ')}` : ''}`);
+if (batchBad.length) failed++;
+console.log(failed ? `\n${failed} board(s) with violations` : '\nAll boards keep clearance, have connected nets, stay inside their outline and export to KiCad; batch ZIPs keep their files.');
 process.exit(failed ? 1 : 0);

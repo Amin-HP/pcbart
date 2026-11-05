@@ -1,6 +1,10 @@
 // Every generator/finish parameter, with its UI control. Lengths are in mm.
 import { FOOTPRINTS } from './board/footprints.js';
 
+// Closest copper may come to the board edge (mm). Fabs mill the outline with some
+// tolerance; KiCad's DRC checks the same value (kicad.js).
+export const EDGE_CLEARANCE = 0.3;
+
 // Footprints for the part list, grouped as the menu shows them.
 const PART_GROUPS = [
   ['Chips', Object.keys(FOOTPRINTS).filter((k) => !['resistor', 'capacitor'].includes(FOOTPRINTS[k].kind))],
@@ -125,7 +129,9 @@ export const SCHEMA = [
     title: 'Shape',
     step: 'image',
     params: [
-      { key: 'artWidth', label: 'Image width', type: 'range', min: 10, max: 250, step: 1, unit: 'mm' },
+      // `batchSized` isn't a setting: main.js sets it while a batch panel's size comes from its CSV.
+      { key: 'artWidth', label: 'Image width', type: 'range', min: 10, max: 250, step: 1, unit: 'mm', visibleIf: (s) => !s.batchSized },
+      { type: 'note', text: 'Each batch panel is sized from its CSV (see Batch).', visibleIf: (s) => s.batchSized },
       { key: 'smooth', label: 'Smoothing', type: 'range', min: 0, max: 3, step: 0.05, unit: 'mm' },
       { key: 'minArea', label: 'Drop islands under', type: 'range', min: 0, max: 50, step: 0.5, unit: 'mm²' },
       { key: 'simplify', label: 'Simplify', type: 'range', min: 0.05, max: 4, step: 0.05, unit: 'mm' },
@@ -177,10 +183,12 @@ export const SCHEMA = [
         key: 'outline',
         label: 'Outline',
         type: 'select',
-        options: [['rect', 'Rectangle'], ['contour', 'Follow the art']],
+        options: [['rect', 'Rectangle'], ['contour', 'Follow the art'], ['alpha', 'Follow transparency (PNG)']],
       },
-      { key: 'margin', label: 'Margin', type: 'range', min: 0.5, max: 30, step: 0.5, unit: 'mm' },
-      { key: 'cornerRadius', label: 'Corner radius', type: 'range', min: 0, max: 20, step: 0.5, unit: 'mm' },
+      { key: 'margin', label: 'Margin', type: 'range', min: 0.5, max: 30, step: 0.5, unit: 'mm', visibleIf: (s) => s.outline !== 'alpha' },
+      { key: 'cornerRadius', label: 'Corner radius', type: 'range', min: 0, max: 20, step: 0.5, unit: 'mm', visibleIf: (s) => s.outline === 'rect' },
+      { key: 'inset', label: 'Art inset', type: 'range', min: 0, max: 10, step: 0.1, unit: 'mm', visibleIf: (s) => s.outline === 'alpha' },
+      { type: 'note', text: `The board is the image's opaque area, exactly. Copper always stays ${EDGE_CLEARANCE} mm from the edge.`, visibleIf: (s) => s.outline === 'alpha' },
       { key: 'label', label: 'Silkscreen label', type: 'text' },
     ],
   },
@@ -271,6 +279,7 @@ export const DEFAULTS = {
   outline: 'rect',
   margin: 5,
   cornerRadius: 2,
+  inset: 0,
   label: 'PCB ART',
   maskColor: 'blue',
   finish: 'enig',

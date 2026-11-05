@@ -16,6 +16,7 @@ import { shadeOf, quantizeWidth, splitByWidth } from './shading.js';
 import { CopperIndex } from './copperIndex.js';
 import { assignNets } from '../board/nets.js';
 import { mulberry32 } from '../util/rng.js';
+import { EDGE_CLEARANCE } from '../params.js';
 
 // Tones parts may sit in (their traces flow or branch around the parts).
 export const PART_STYLES = ['traces', 'traces-masked', 'maze'];
@@ -48,14 +49,20 @@ export function generate(sources, p, sideParams, placement = {}) {
   const twoSided = p.layers === 2 && !!sources.bottom;
   const bottom = twoSided ? sideRegions(sources.bottom, { ...p, ...sideParams.bottom }, centreOf(top.box)) : null;
 
-  // 2. The outline follows the top shape, the bottom shape, their union, or is a
-  //    rectangle. Art outside a followed shape would hang off the board, so every
-  //    side's tones are clipped to it.
+  // 2. The outline follows the top shape, the bottom shape, their union, the top image's
+  //    opaque area, or is a rectangle. Art outside a followed shape would hang off the
+  //    board, so every side's tones are clipped to it. The opaque area is the outline
+  //    itself (no margin), so art keeps `inset` from it and copper at least the edge
+  //    clearance.
   const followed = followedShape(p.outline, top, bottom);
   if (followed) {
+    const within = (d) => (d > 0 ? offset(followed, -d, 'miter', 4) : followed);
+    const alpha = p.outline === 'alpha';
+    const copperArea = alpha ? within(Math.max(p.inset, EDGE_CLEARANCE)) : followed;
+    const otherArea = alpha ? within(p.inset) : followed;
     for (const side of [top, bottom]) {
       if (!side) continue;
-      for (const tone of side.active) tone.region = intersection(tone.region, followed);
+      for (const tone of side.active) tone.region = intersection(tone.region, isCopperStyle(tone.style) ? copperArea : otherArea);
       side.active = side.active.filter((t) => t.region.length);
     }
   }
@@ -242,6 +249,9 @@ function sideRegions(src, q, centre) {
     width: W,
     height: H,
     box: [ox, oy, ox + W * mmPerPx, oy + H * mmPerPx],
+    get opaqueShape() {
+      return opaqueShape(src, mmPerPx, ox, oy, q);
+    },
     get shape() {
       return this.active.length ? union(this.active.flatMap((t) => t.region)) : [];
     },
@@ -249,6 +259,65 @@ function sideRegions(src, q, centre) {
 }
 
 const centreOf = ([x0, y0, x1, y1]) => [(x0 + x1) / 2, (y0 + y1) / 2];
+
+const isCopperStyle = (style) => !style.startsWith('silk-') && style !== 'bare';
+
+// The image's opaque area (alpha ≥ 50 %) in mm, Clipper paths, holes included. It is the
+// board outline as drawn: traced at full resolution with no smoothing or 45° snapping, on
+// pixel edges (so it lines up with the source image), sharp corners restored. Specks and
+// holes under `minArea` are dropped (too small to mill). Without transparency it is the
+// image's rectangle.
+function opaqueShape(src, mmPerPx, ox, oy, q) {
+  const { alpha, width: W, height: H } = src;
+  const rect = toClip([[[ox, oy], [ox + W * mmPerPx, oy], [ox + W * mmPerPx, oy + H * mmPerPx], [ox, oy + H * mmPerPx]]]);
+  if (!alpha) return rect;
+  // A transparent 1 px frame, so shapes touching the image border close on its edge.
+  const pw = W + 2;
+  const field = new Float32Array(pw * (H + 2)).fill(1);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) field[(y + 1) * pw + x + 1] = 1 - alpha[y * W + x] / 255;
+  const loops = traceContours(field, pw, H + 2, 0.5, false).map((loop) => loop.map(([x, y]) => [ox + (x - 1) * mmPerPx, oy + (y - 1) * mmPerPx]));
+  const traced = union(toClip(loops), 'evenodd').filter((path) => Math.abs(area(path)) >= q.minArea);
+  const out = [];
+  for (const poly of fromClip(traced)) {
+    // Merge collinear points first, so straight runs are single long edges and the cut
+    // corners stand out; only then smooth away pixel steps.
+    const runs = simplifyPolygon(poly, 0.05 * mmPerPx);
+    const s = runs && simplifyPolygon(sharpenCorners(runs, mmPerPx), 0.25 * mmPerPx);
+    if (s) out.push(s);
+  }
+  const shape = union(toClip(out), 'evenodd');
+  return shape.length ? shape : rect;
+}
+
+// Marching squares cuts every sharp corner with a short diagonal (about 0.7 px). Where a
+// short edge sits between two long ones that meet at an angle, both of its ends move to
+// where the long edges' lines cross, which restores the corner. Curves are made of short
+// edges only, so they stay as they are.
+function sharpenCorners(pts, px) {
+  const n = pts.length;
+  const len = (i) => Math.hypot(pts[(i + 1) % n][0] - pts[i][0], pts[(i + 1) % n][1] - pts[i][1]);
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const a = pts[(i + n - 1) % n], b = pts[i], c = pts[(i + 1) % n], d = pts[(i + 2) % n];
+    if (len(i) < 1.6 * px && len((i + n - 1) % n) > 3 * px && len((i + 1) % n) > 3 * px) {
+      const u = [b[0] - a[0], b[1] - a[1]], v = [d[0] - c[0], d[1] - c[1]];
+      const cr = u[0] * v[1] - u[1] * v[0];
+      if (Math.abs(cr) > 0.34 * Math.hypot(...u) * Math.hypot(...v)) {
+        // a + t·u meets c + s·v
+        const t = ((c[0] - a[0]) * v[1] - (c[1] - a[1]) * v[0]) / cr;
+        const x = [a[0] + t * u[0], a[1] + t * u[1]];
+        if (Math.hypot(x[0] - (b[0] + c[0]) / 2, x[1] - (b[1] + c[1]) / 2) < 1.6 * px) {
+          out.push(x);
+          i++; // c is replaced too
+          if (i === n) out.shift(); // the corner wrapped onto the first point
+          continue;
+        }
+      }
+    }
+    out.push(b);
+  }
+  return out;
+}
 
 // The grey level that a fraction q of the pixels are darker than (0…1).
 function percentile(gray, q) {
@@ -287,6 +356,7 @@ function applyShading(list) {
 
 function followedShape(outline, top, bottom) {
   if (outline === 'rect') return null;
+  if (outline === 'alpha') return top.opaqueShape;
   let shape = top.shape;
   if (outline === 'contour-bottom' && bottom) shape = bottom.shape;
   if (outline === 'contour-union' && bottom) shape = union([...top.shape, ...bottom.shape]);
@@ -448,6 +518,7 @@ function dropSlivers(paths, width) {
 
 // `followed` is the shape a shape-following outline grows from, or null for a rectangle.
 function makeOutline(followed, [x0, y0, x1, y1], p) {
+  if (p.outline === 'alpha') return fromClip(followed);
   if (followed?.length) {
     return fromClip(offset(followed, p.margin, 'round').filter((path) => area(path) > 0));
   }

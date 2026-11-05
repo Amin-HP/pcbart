@@ -7,6 +7,7 @@
 // counter-clockwise on screen, the model's turn clockwise.
 import { FOOTPRINTS } from '../board/footprints.js';
 import { splitHoles } from '../geom/clip.js';
+import { EDGE_CLEARANCE } from '../params.js';
 
 const FILE_VERSION = 20240108; // KiCad 8.0
 const ORIGIN = 10;
@@ -234,7 +235,7 @@ export function kicadPro(board, name) {
           min_via_annular_width: min(board.vias.map((v) => (v.diameter - v.drill) / 2), 0.1),
           min_hole_to_hole: 0.25,
           min_hole_clearance: 0.25,
-          min_copper_edge_clearance: 0.3,
+          min_copper_edge_clearance: EDGE_CLEARANCE,
           solder_mask_to_copper_clearance: 0,
         },
       },

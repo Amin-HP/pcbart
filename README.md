@@ -22,8 +22,10 @@ The app has two steps:
    up each side's tone layers, with the original and the tone map side by side.
 2. **Board**: traces, components, vias, board outline and finish, in 2D or 3D; switch between
    the top and bottom side on two-layer boards. Drag parts to move them; double-click to
-   rotate. The outline can be a rectangle or follow the top shape, the bottom shape, or the
-   union of both.
+   rotate. The outline can be a rectangle, follow the art (top shape, bottom shape, or the
+   union of both, grown by a margin), or **follow transparency**: the board is exactly the
+   PNG's opaque area, with its sharp corners and cut-outs and no margin. *Art inset* keeps
+   the art that far from the edge; copper always stays 0.3 mm from it, as fabs require.
 
 On two-layer boards the bottom image is mirrored so it reads correctly when the board is
 turned over. Vias go through the board, so each side's copper keeps clearance from every
@@ -88,6 +90,23 @@ one), footprints are real footprints with pads, copper areas are zones (press **
 them), and the net class and design rules come from the board's settings. Art traces end in
 the open on purpose, so the project tells the DRC to ignore dangling tracks and vias.
 
+**Export → 3D model** downloads the board as the 3D view shows it (painted faces, drill holes and,
+if *Components* is on, the parts) as a binary glTF file (`.glb`) at real size, for Blender,
+Windows 3D Viewer, online glTF viewers and renders. It is a picture model, not a mechanical one:
+use KiCad's STEP export for enclosure CAD.
+
+## Batch
+
+The **Batch** step turns a whole ZIP of PNGs into 3D models with one set of settings. Open a ZIP of
+PNGs (with a CSV if you have one) and all panels appear together, drawn as boards. Click one to
+tune it in the normal steps; every panel gets the same settings. **Export all as 3D (ZIP)** gives
+back the same ZIP, every file byte for byte under its own name, with a `.glb` named after each
+image next to it.
+
+A CSV needs a `file` column; `id`, `piece` (or `place`) and `width cm` (or `width mm`) are used when
+they are there. With a width, a panel is made at that real size, so traces match across panels;
+*Panel size* scales them all. Without one, panels use the *Image width* setting.
+
 ## How it works
 
 ```
@@ -96,7 +115,7 @@ image ─► grayscale + blur ─► tone thresholds ─► marching-squares out
       ─► component placement (keep-out boxes cut out of the shape, pin escape stubs/vias)
       ─► inward offset rings, one trace pitch apart (contour-parallel fill)
       ─► breaks + vias with keep-out ─► other tone textures ─► clearance repair ─► board model (mm)
-      ─► 2D SVG view (realistic / layers) · 3D view (Three.js) · SVG & JSON export
+      ─► 2D SVG view (realistic / layers) · 3D view (Three.js) · SVG, GLB & JSON export
 ```
 
 | Folder | What lives there |

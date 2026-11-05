@@ -11,10 +11,12 @@
         <div class="brand">
           <h1>PCB Art</h1>
           <span id="project-name"></span>
+          <select id="batch-panel" aria-label="Batch panel to edit" hidden></select>
         </div>
         <nav class="steps" aria-label="Steps">
           <button type="button" data-step="image" class="active"><b>1</b> Image &amp; tones</button>
           <button type="button" data-step="board"><b>2</b> Board</button>
+          <button type="button" data-step="batch"><b aria-hidden="true">▦</b> Batch</button>
         </nav>
         <div class="group history">
           <button id="undo" class="btn" type="button" disabled title="Undo (Ctrl/⌘+Z)" aria-label="Undo"><span class="icon" aria-hidden="true">↶</span><span class="wide-only"> Undo</span></button>
@@ -31,6 +33,7 @@
           <div class="menu-panel align-right" role="menu">
             <button id="export-gerber" class="menu-item" type="button" role="menuitem"><b>Gerber</b><small>Fab files for JLCPCB, PCBWay… (ZIP)</small></button>
             <button id="export-kicad" class="menu-item" type="button" role="menuitem"><b>KiCad</b><small>Board + project with nets and design rules (ZIP)</small></button>
+            <button id="export-glb" class="menu-item" type="button" role="menuitem"><b>3D model</b><small>Board with parts for Blender and 3D viewers (GLB)</small></button>
             <button id="export-svg" class="menu-item" type="button" role="menuitem"><b>SVG</b><small>Artwork of the side shown, at real size</small></button>
             <button id="export-json" class="menu-item" type="button" role="menuitem"><b>JSON</b><small>Board model and all settings</small></button>
           </div>
@@ -101,6 +104,32 @@
           <div id="viewer3d" hidden></div>
           <button id="update-board" class="btn primary update stage-action" type="button" disabled title="Generate the board from the current settings (Ctrl/⌘+Enter)">Update</button>
           <div class="drop-hint">Drop image to load</div>
+        </main>
+      </section>
+
+      <section id="page-batch" class="page" hidden>
+        <aside class="sidebar">
+          <section class="input">
+            <label class="btn primary file">Open batch ZIP…<input id="batch-file" type="file" accept=".zip,application/zip" hidden /></label>
+            <span id="batch-name" class="source-name"></span>
+          </section>
+          <details class="section" open>
+            <summary>Batch</summary>
+            <div class="section-body">
+              <label id="batch-scale-row" class="row range" hidden>
+                <span class="row-head"><span>Panel size</span><output id="batch-scale-out"></output></span>
+                <input id="batch-scale" type="range" min="10" max="200" step="5" value="100" />
+              </label>
+              <p id="batch-note" class="note">A ZIP of PNGs and, if you have one, a CSV with a <b>file</b> column. Tune one panel; every panel gets the same settings. The download is the same ZIP, names untouched, with a <b>.glb</b> next to each image.</p>
+            </div>
+          </details>
+        </aside>
+        <main id="batch-stage" class="drop-target">
+          <div id="batch-grid"></div>
+          <p id="batch-empty" class="placeholder">Open or drop a ZIP of PNGs</p>
+          <div id="batch-progress" hidden><i></i></div>
+          <button id="batch-export" class="btn primary update stage-action" type="button" disabled>Export all as 3D (ZIP)</button>
+          <div class="drop-hint">Drop ZIP to load</div>
         </main>
       </section>
 

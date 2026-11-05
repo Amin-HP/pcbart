@@ -9,7 +9,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { renderSVG } from './svg2d.js';
 import { MASK_COLORS } from '../board/colors.js';
-import { pointInPolys } from '../geom/clip.js';
+import { pointInPolys, islands } from '../geom/clip.js';
 
 const THICKNESS = 1.6;
 const COPPER = 0.035;
@@ -146,6 +146,20 @@ export class Viewer3D {
   }
 }
 
+// The board as a standalone model, for 3D export (export/glb.js). File formats have no
+// polygon offset, so the painted faces lie exactly on the slab, which drops its own caps.
+export async function boardModel(board, { finish, maskColor, parts = true }) {
+  const [maps, bottomMaps] = await Promise.all([
+    boardMaps(board, finish, maskColor, 'top'),
+    board.layers === 2 ? boardMaps(board, finish, maskColor, 'bottom') : null,
+  ]);
+  const group = boardMesh(board, maps, bottomMaps, maskColor, { solid: true });
+  if (parts) group.add(partMeshes(board, partMaterials()));
+  return group;
+}
+
+export const disposeModel = (root) => disposeTree(root, {});
+
 // ---- board -------------------------------------------------------------
 
 // Maps for one side, in board coordinates (not mirrored): the bottom face's UVs use the
@@ -204,86 +218,109 @@ function rasterize(svg) {
   });
 }
 
-function boardMesh(board, maps, bottomMaps, maskColor) {
+function boardMesh(board, maps, bottomMaps, maskColor, { solid = false } = {}) {
   const { width: W, height: H } = board;
-  const shapes = board.outline.map((poly) => new THREE.Shape(poly.map(([x, y]) => new THREE.Vector2(x, -y))));
+  // An outline can have cut-outs (a PNG's transparent holes): one shape per island.
+  const pieces = islands(board.outline);
+  const toV = (poly) => poly.map(([x, y]) => new THREE.Vector2(x, -y));
+  const shapes = pieces.map(({ outer, holes }) => {
+    const shape = new THREE.Shape(toV(outer));
+    shape.holes.push(...holes.map((h) => new THREE.Path(toV(h))));
+    return shape;
+  });
   for (const v of board.vias) {
-    const i = board.outline.findIndex((poly) => pointInPolys(v.x, v.y, [poly]));
+    const i = pieces.findIndex(({ outer, holes }) => pointInPolys(v.x, v.y, [outer, ...holes]));
     if (i >= 0) shapes[i].holes.push(new THREE.Path().absarc(v.x, -v.y, v.drill / 2, 0, Math.PI * 2, true));
   }
 
   const group = new THREE.Group();
+  group.name = 'PCB';
+  const maskMaterial = () => new THREE.MeshStandardMaterial({ name: 'Solder mask', color: MASK_COLORS[maskColor], roughness: 0.45 });
 
   // Laminate: bottom solder mask on the caps, FR4 on the edges and hole walls.
-  const slab = new THREE.Mesh(
-    new THREE.ExtrudeGeometry(shapes, { depth: THICKNESS, bevelEnabled: false, curveSegments: 10 }),
-    [
-      new THREE.MeshStandardMaterial({ color: MASK_COLORS[maskColor], roughness: 0.45 }),
-      new THREE.MeshStandardMaterial({ color: '#b3a473', roughness: 0.8 }),
-    ],
-  );
+  const slabGeo = new THREE.ExtrudeGeometry(shapes, { depth: THICKNESS, bevelEnabled: false, curveSegments: 10 });
+  if (solid) slabGeo.groups = slabGeo.groups.filter((g) => g.materialIndex === 1);
+  const slab = new THREE.Mesh(slabGeo, [maskMaterial(), new THREE.MeshStandardMaterial({ name: 'FR4', color: '#b3a473', roughness: 0.8 })]);
+  slab.name = 'Laminate';
   // Only parts cast shadows: the slab shadowing its own top face (2 µm below) causes acne.
   slab.receiveShadow = true;
   group.add(slab);
 
   // The surfaces carry the rendered layers; UVs map board mm onto the textures.
-  const surface = (m, z, material = {}) => {
+  const surface = (name, material, z, down) => {
     const geo = new THREE.ShapeGeometry(shapes, 10);
     const pos = geo.attributes.position;
     const uv = geo.attributes.uv;
     for (let i = 0; i < pos.count; i++) uv.setXY(i, pos.getX(i) / W, 1 + pos.getY(i) / H);
-    const mesh = new THREE.Mesh(
-      geo,
-      new THREE.MeshStandardMaterial({
-        map: m.color,
-        metalnessMap: m.metal,
-        metalness: 1,
-        roughnessMap: m.rough,
-        roughness: 1,
-        bumpMap: m.bump,
-        bumpScale: 0.6,
-        // Drawn over the slab's own face, 2 µm away: without an offset the two
-        // z-fight into streaks.
-        polygonOffset: true,
-        polygonOffsetFactor: -2,
-        polygonOffsetUnits: -4,
-        ...material,
-      }),
-    );
+    if (down) faceDown(geo);
+    const mesh = new THREE.Mesh(geo, material);
+    mesh.name = name;
     mesh.position.z = z;
     mesh.receiveShadow = true;
     group.add(mesh);
   };
-  surface(maps, THICKNESS + 0.002);
-  // The bottom face points down: same geometry, seen from its back.
-  if (bottomMaps) surface(bottomMaps, -0.002, { side: THREE.BackSide });
+  const painted = (name, m) =>
+    new THREE.MeshStandardMaterial({
+      name,
+      map: m.color,
+      metalnessMap: m.metal,
+      metalness: 1,
+      roughnessMap: m.rough,
+      roughness: 1,
+      bumpMap: m.bump,
+      bumpScale: 0.6,
+      // In the view the faces are drawn over the slab's own, 2 µm away: without an
+      // offset the two z-fight into streaks.
+      polygonOffset: !solid,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -4,
+    });
+  const lift = solid ? 0 : 0.002;
+  surface('Top', painted('Top layers', maps), THICKNESS + lift, false);
+  if (bottomMaps) surface('Bottom', painted('Bottom layers', bottomMaps), -lift, true);
+  else if (solid) surface('Bottom', maskMaterial(), 0, true);
   return group;
+}
+
+// Turns a flat geometry over to face -Z (reversed winding, normals down), keeping its UVs.
+function faceDown(geo) {
+  const idx = geo.index.array;
+  for (let i = 0; i < idx.length; i += 3) [idx[i + 1], idx[i + 2]] = [idx[i + 2], idx[i + 1]];
+  const n = geo.attributes.normal;
+  for (let i = 0; i < n.count; i++) n.setXYZ(i, 0, 0, -1);
 }
 
 // ---- parts -------------------------------------------------------------
 
 function partMaterials() {
-  return {
+  const m = {
     epoxy: new THREE.MeshStandardMaterial({ color: '#1b1c1f', roughness: 0.55 }),
     tin: new THREE.MeshStandardMaterial({ color: '#d4d7dc', metalness: 1, roughness: 0.3 }),
     ceramic: new THREE.MeshStandardMaterial({ color: '#b48a58', roughness: 0.65 }),
     resistor: new THREE.MeshStandardMaterial({ color: '#151515', roughness: 0.5 }),
     can: new THREE.MeshStandardMaterial({ color: '#c9cdd2', metalness: 1, roughness: 0.25 }),
   };
+  for (const [name, mat] of Object.entries(m)) mat.name = name; // shown in 3D apps after export
+  return m;
 }
 
 function partMeshes(board, m) {
   const group = new THREE.Group();
+  group.name = 'Parts';
   const z0 = THICKNESS + COPPER;
+  let part = null; // each part's boxes go in a group named by its reference (U1, R3…)
   // Axis-aligned box from board-coordinate bounds (x0..x1, y0..y1) and height range.
   const box = (x0, y0, x1, y1, zA, zB, mat) => {
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(Math.abs(x1 - x0), Math.abs(y1 - y0), zB - zA), mat);
     mesh.position.set((x0 + x1) / 2, -(y0 + y1) / 2, (zA + zB) / 2);
     mesh.castShadow = true;
-    group.add(mesh);
+    part.add(mesh);
   };
 
   for (const c of board.components) {
+    part = new THREE.Group();
+    part.name = c.ref;
+    group.add(part);
     const swap = c.rotation % 180 !== 0;
     const bw = swap ? c.body.h : c.body.w;
     const bh = swap ? c.body.w : c.body.h;

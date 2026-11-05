@@ -2,7 +2,7 @@ import './style.css';
 import { SCHEMA, BOARD_DEFAULTS, SIDE_DEFAULTS, SIDE_KEYS, STYLES, STYLE_COLORS, fabWarnings } from './params.js';
 import { buildControls } from './ui/controls.js';
 import { loadImageFile, loadImageUrl, imageToDataUrl, rasterize } from './image/load.js';
-import { toGray, toneThresholds } from './image/raster.js';
+import { toGray, toneThresholds, opaquePixels } from './image/raster.js';
 import { SAMPLES } from './samples.js';
 import { generate } from './gen/generate.js';
 import { legacyPartList } from './gen/components.js';
@@ -12,6 +12,7 @@ import { fabricationFiles } from './export/gerber.js';
 import { kicadFiles } from './export/kicad.js';
 import { zip } from './export/zip.js';
 import { download } from './export/download.js';
+import { readBatch, outputFiles } from './batch.js';
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
@@ -58,6 +59,8 @@ let statsLine = '';
 let imageCount = 0; // ids for loaded images, so settingsKey() can tell images apart
 // Parts the user moved or rotated, by reference, in shape coordinates.
 let placement = {};
+// The open batch, or null: { name, entries, panels, current, scale, grays, token, job }.
+let batch = null;
 let viewer3d = null; // created on first visit to the 3D tab
 let refit3d = true;
 
@@ -183,13 +186,19 @@ for (const b of $$('#side-tabs button')) b.addEventListener('click', () => setIm
 async function setImage(name, url, label, options = {}) {
   const side = sides[name];
   const stored = options.stored ? url : imageToDataUrl(await loadImageUrl(url, label));
+  if (name === 'top' && batch) {
+    batch.current = options.panel ?? null;
+    $('#batch-panel').value = options.panel?.path ?? '';
+    syncBatchSelection();
+    if (!options.panel) side.controls.set('batchSized', false);
+  }
   side.image = await loadImageUrl(stored, label);
   side.imageUrl = stored;
   side.imageId = ++imageCount;
   side.name = label;
   side.ui.label.textContent = label;
   if (name === 'top') {
-    placement = {};
+    placement = options.panel?.placement ?? {};
     projectName = slug(label);
     $('#project-name').textContent = label;
   }
@@ -221,7 +230,8 @@ function rasterizeSide(name) {
 function autoTones(name) {
   const side = sides[name];
   if (!side.source) return;
-  let gray = toGray(side.source.imageData);
+  // Batch panels share one set of thresholds, split from all their pixels together.
+  let gray = name === 'top' && batch?.current ? batch.grays : opaquePixels(toGray(side.source.imageData), side.source.alpha);
   if (side.params.invert) gray = gray.map((v) => 1 - v);
   toneThresholds(gray, side.params.tones).forEach((t, i) => side.controls.set(`t${i + 1}`, Math.round(t * 100) / 100));
 }
@@ -249,6 +259,7 @@ for (const target of $$('.drop-target')) {
     target.classList.remove('drop');
     const file = e.dataTransfer.files[0];
     if (file?.name.endsWith('.json')) openProject(file);
+    else if (/\.zip$/i.test(file?.name ?? '')) openBatch(file);
     else openFile(view.step === 'image' ? view.imageSide : 'top', file);
   });
 }
@@ -432,6 +443,11 @@ function restore(snap) {
   if (sides.top.name) {
     projectName = slug(sides.top.name);
     $('#project-name').textContent = sides.top.name;
+  }
+  if (batch) {
+    batch.current = batch.panels.find((p) => p.imageId === sides.top.imageId) ?? null;
+    $('#batch-panel').value = batch.current?.path ?? '';
+    syncBatchSelection();
   }
   if (!twoLayers()) view.imageSide = 'top';
   syncSideUi();
@@ -640,10 +656,12 @@ function setStep(step) {
   for (const b of $$('.steps button')) b.classList.toggle('active', b.dataset.step === step);
   $('#page-image').hidden = step !== 'image';
   $('#page-board').hidden = step !== 'board';
+  $('#page-batch').hidden = step !== 'batch';
   if (step === 'board') {
     refit = true; // the viewer was hidden, so fit it to its real size now
     draw();
   } else viewer3d?.stop();
+  if (step === 'batch') refreshPreviews();
 }
 
 for (const b of $$('.steps button')) b.addEventListener('click', () => setStep(b.dataset.step));
@@ -762,6 +780,20 @@ $('#export-kicad').addEventListener('click', () => {
   download(`${projectName}-kicad.zip`, zip(kicadFiles(result.board, projectName)), 'application/zip');
   setStatus(`Exported ${projectName}-kicad.zip · open ${projectName}.kicad_pro in KiCad 8 or later`, false);
 });
+$('#export-glb').addEventListener('click', async () => {
+  if (!result) return;
+  const board = result.board;
+  setStatus('Exporting 3D model…', false);
+  try {
+    // Lazy, like the 3D view: Three.js loads only when needed.
+    const { boardGLB } = await import('./export/glb.js');
+    const glb = await boardGLB(board, { finish: state.finish, maskColor: state.maskColor, parts: view.layers.parts, name: projectName });
+    download(`${projectName}.glb`, glb, 'model/gltf-binary');
+    setStatus(`Exported ${projectName}.glb (${(glb.byteLength / 1e6).toFixed(1)} MB) · ${view.layers.parts ? 'with' : 'without'} parts, as shown`, false);
+  } catch (err) {
+    setStatus(`Could not export the 3D model: ${err.message}`, true);
+  }
+});
 $('#export-svg').addEventListener('click', () => {
   if (result) download(`${projectName}${view.side === 'bottom' ? '-bottom' : ''}.svg`, renderOptions(true), 'image/svg+xml');
 });
@@ -769,6 +801,241 @@ $('#export-json').addEventListener('click', () => {
   if (!result) return;
   const sideParams = { top: sides.top.params, bottom: twoLayers() ? sides.bottom.params : null };
   download(`${projectName}.board.json`, JSON.stringify({ params: state, sides: sideParams, placement, board: result.board }), 'application/json');
+});
+
+// ---- batch -------------------------------------------------------------
+
+// All panels of a batch use the settings on screen, whichever panel they were tuned on. Only
+// the size (from the CSV) and moved parts belong to a panel. Previews and the export make
+// each board the same way the Board step does, and share them when nothing changed.
+
+const pause = () => new Promise((resolve) => setTimeout(resolve, 16)); // lets the page paint
+
+const widthOf = (panel, params = sides.top.params) => (panel.widthMm ? panel.widthMm * batch.scale : params.artWidth);
+const placementOf = (panel) => (panel === batch.current ? placement : panel.placement ?? {});
+
+function currentSettings() {
+  return { board: { ...state, layers: 1 }, top: { ...sides.top.params }, bottom: { ...sides.bottom.params } };
+}
+
+async function panelBoard(panel, settings) {
+  const { maskColor: _m, finish: _f, ...board } = settings.board;
+  const key = JSON.stringify([board, { ...settings.top, artWidth: 0, batchSized: false }, widthOf(panel, settings.top), placementOf(panel)]);
+  if (panel.made?.key === key) return panel.made.board;
+  const image = await loadImageUrl(panel.url, panel.file);
+  const source = rasterize(image, settings.top.workRes, { flipX: !!settings.top.mirror });
+  const top = { ...settings.top, artWidth: widthOf(panel, settings.top) };
+  const made = generate({ top: source, bottom: null }, settings.board, { top, bottom: settings.bottom }, placementOf(panel));
+  panel.made = { key, board: made.board };
+  panel.look = null; // the preview shows an older board
+  return made.board;
+}
+
+function panelNote(panel) {
+  const b = panel.made?.board;
+  if (!b) return panel.widthMm ? `${(widthOf(panel) / 10).toFixed(1)} cm wide` : '';
+  const size = `${(b.width / 10).toFixed(1)} × ${(b.height / 10).toFixed(1)} cm`;
+  return b.stats.unplaced ? `${size} · ${b.stats.unplaced} part${b.stats.unplaced > 1 ? 's' : ''} didn't fit` : size;
+}
+
+// The cards draw all panels as boards, one at a time so the page stays responsive. A newer
+// call (or an export) takes over through `token`.
+async function refreshPreviews() {
+  if (!batch) return;
+  const token = ++batch.token;
+  const settings = currentSettings();
+  const layers = { ...view.layers, source: false, shape: false };
+  const look = JSON.stringify([state.maskColor, state.finish, layers]);
+  let done = 0;
+  for (const panel of batch.panels) {
+    await pause();
+    if (!batch || token !== batch.token || view.step !== 'batch') return;
+    try {
+      const board = await panelBoard(panel, settings);
+      if (token !== batch.token) return;
+      if (panel.look !== look) {
+        const k = Math.min(480 / board.width, 320 / board.height);
+        const svg = renderSVG(board, { mode: 'real', layers, finish: state.finish, maskColor: state.maskColor, forExport: true, side: 'top', mirror: false, pixelSize: [Math.round(board.width * k), Math.round(board.height * k)] });
+        URL.revokeObjectURL(panel.thumbUrl);
+        panel.thumbUrl = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+        panel.card.querySelector('img').src = panel.thumbUrl;
+        panel.look = look;
+      }
+      panel.error = null;
+    } catch (err) {
+      console.error(err);
+      panel.error = err.message;
+    }
+    panel.card.classList.toggle('failed', !!panel.error);
+    panel.card.querySelector('small.size').textContent = panel.error ? `Failed: ${panel.error}` : panelNote(panel);
+    setStatus(`Drawing panels with the current settings… ${++done} of ${batch.panels.length}`, false);
+  }
+  const unfit = batch.panels.filter((p) => p.made?.board.stats.unplaced).length;
+  setStatus(`${batch.panels.length} panels with the current settings${unfit ? ` · parts didn't all fit on ${unfit}` : ''} · click one to tune it`, false);
+}
+
+function syncBatchSelection() {
+  for (const p of batch.panels) p.card.classList.toggle('active', p === batch.current);
+  $('#batch-panel').hidden = false;
+  $('#project-name').hidden = !!batch.current;
+}
+
+async function selectPanel(panel, options = {}) {
+  if (batch.current) batch.current.placement = placement;
+  const c = sides.top.controls;
+  c.set('batchSized', !!panel.widthMm);
+  if (panel.widthMm) c.set('artWidth', widthOf(panel));
+  await setImage('top', panel.url, panel.file, { stored: true, keepTones: true, panel, ...options });
+  panel.imageId = sides.top.imageId; // how undo finds the panel a snapshot shows
+}
+
+function panelCard(panel) {
+  const card = document.createElement('button');
+  card.type = 'button';
+  card.className = 'batch-card';
+  const thumb = document.createElement('span');
+  thumb.className = 'thumb';
+  const img = new Image();
+  img.alt = '';
+  img.src = panel.url;
+  thumb.append(img);
+  const id = document.createElement('b');
+  id.textContent = panel.id;
+  const piece = document.createElement('small');
+  piece.textContent = panel.piece;
+  piece.title = panel.file;
+  const size = document.createElement('small');
+  size.className = 'size';
+  card.append(thumb, id, piece, size);
+  card.addEventListener('click', async () => {
+    if (panel !== batch.current) await selectPanel(panel);
+    setStep('board');
+  });
+  return card;
+}
+
+async function openBatch(file) {
+  if (batch?.job) return;
+  try {
+    setStatus(`Reading ${file.name}…`, false);
+    const { entries, panels, csv, missing } = await readBatch(await file.arrayBuffer());
+    if (batch) {
+      batch.token++;
+      for (const p of batch.panels) URL.revokeObjectURL(p.thumbUrl);
+    }
+    // Panels decode the way setImage stores an image, so a panel's board here is the one
+    // the Board step shows. A small copy of each goes into the shared thresholds.
+    const grays = [];
+    let transparent = false;
+    for (const [i, panel] of panels.entries()) {
+      setStatus(`Reading ${panel.file} (${i + 1} of ${panels.length})…`, false);
+      await pause();
+      const blobUrl = URL.createObjectURL(new Blob([panel.bytes], { type: panel.file.endsWith('.png') ? 'image/png' : '' }));
+      try {
+        const image = await loadImageUrl(blobUrl, panel.file);
+        panel.url = imageToDataUrl(image);
+        const small = rasterize(image, 128);
+        grays.push(opaquePixels(toGray(small.imageData), small.alpha));
+        transparent ||= !!small.alpha;
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+    }
+    const allGrays = new Float32Array(grays.reduce((n, g) => n + g.length, 0));
+    grays.reduce((at, g) => (allGrays.set(g, at), at + g.length), 0);
+
+    batch = { name: file.name.replace(/\.zip$/i, ''), entries, panels, current: null, scale: 1, grays: allGrays, token: 0, job: null };
+    $('#batch-name').textContent = `${file.name} · ${panels.length} image${panels.length > 1 ? 's' : ''}${csv ? ` · ${csv}` : ''}`;
+    $('#batch-grid').replaceChildren(...panels.map((p) => (p.card = panelCard(p))));
+    $('#batch-empty').hidden = true;
+    $('#batch-export').disabled = false;
+    $('#batch-panel').replaceChildren(...panels.map((p) => new Option(p.id, p.path)));
+    const sized = panels.some((p) => p.widthMm);
+    $('#batch-scale-row').hidden = !sized;
+    $('#batch-scale').value = 100;
+    syncScale();
+    $('#batch-note').textContent = sized
+      ? 'Panels are made at the real size in the CSV, so traces match across them. Tune one panel; every panel gets the same settings.'
+      : 'No sizes in a CSV, so every panel is as wide as the Image width setting. Tune one panel; every panel gets the same settings.';
+    if (missing.length) setStatus(`The CSV lists files that aren't in the ZIP: ${missing.join(', ')}`, true);
+
+    if (transparent) {
+      boardControls.set('outline', 'alpha');
+      boardControls.set('inset', 0);
+    }
+    await selectPanel(panels[0], { keepTones: false });
+    clearHistory();
+    setStep('batch');
+  } catch (err) {
+    console.error(err);
+    setStatus(`Could not open ${file.name}: ${err.message}`, true);
+  }
+}
+
+function syncScale() {
+  $('#batch-scale-out').textContent = `${Math.round(batch.scale * 100)} % of the CSV`;
+}
+
+$('#batch-file').addEventListener('change', (e) => {
+  if (e.target.files[0]) openBatch(e.target.files[0]);
+  e.target.value = '';
+});
+$('#batch-panel').addEventListener('change', (e) => selectPanel(batch.panels.find((p) => p.path === e.target.value)));
+$('#batch-scale').addEventListener('input', (e) => {
+  batch.scale = Number(e.target.value) / 100;
+  syncScale();
+  if (batch.current?.widthMm) sides.top.controls.set('artWidth', widthOf(batch.current));
+  markPending();
+});
+$('#batch-scale').addEventListener('change', refreshPreviews);
+
+// Turns every panel into a model with the settings as they were when it started. The
+// download holds the input's files as they came, plus a model per image.
+$('#batch-export').addEventListener('click', async () => {
+  if (batch.job) {
+    batch.job.cancelled = true;
+    return;
+  }
+  const job = (batch.job = { cancelled: false });
+  batch.token++; // stops the previews
+  const button = $('#batch-export');
+  const bar = $('#batch-progress');
+  const settings = currentSettings();
+  const look = { finish: state.finish, maskColor: state.maskColor, parts: view.layers.parts };
+  const { panels, entries, name } = batch;
+  const models = new Map(), failed = [];
+  bar.hidden = false;
+  try {
+    const { boardGLB } = await import('./export/glb.js');
+    for (const [i, panel] of panels.entries()) {
+      button.textContent = `Cancel (${i} of ${panels.length})`;
+      bar.firstElementChild.style.width = `${(100 * i) / panels.length}%`;
+      setStatus(`Making ${panel.id} (${i + 1} of ${panels.length})…`, false);
+      await pause();
+      if (job.cancelled) break;
+      try {
+        const board = await panelBoard(panel, settings);
+        models.set(panel.path, new Uint8Array(await boardGLB(board, { ...look, name: panel.id })));
+      } catch (err) {
+        console.error(err);
+        failed.push(`${panel.id} (${err.message})`);
+      }
+    }
+    if (job.cancelled) setStatus('Export cancelled, nothing was downloaded', false);
+    else {
+      const out = zip(outputFiles(entries, models));
+      download(`${name}-3d.zip`, out, 'application/zip');
+      const message = `Exported ${name}-3d.zip · ${models.size} models with the original files · ${(out.length / 1e6).toFixed(1)} MB`;
+      setStatus(failed.length ? `${message} · ⚠ no model for ${failed.join(', ')}` : message, failed.length > 0);
+    }
+  } catch (err) {
+    console.error(err);
+    setStatus(`Export failed: ${err.message}`, true);
+  } finally {
+    batch.job = null;
+    bar.hidden = true;
+    button.textContent = 'Export all as 3D (ZIP)';
+  }
 });
 
 syncSideUi();

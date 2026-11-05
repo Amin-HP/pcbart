@@ -32,7 +32,9 @@ export function imageToDataUrl(img, maxDim = 2048) {
 }
 
 // Scales so the longest side is maxDim px, flattened onto white. `flipX` mirrors the image
-// (the bottom side of a board is seen from below).
+// (the bottom side of a board is seen from below). `alpha` is the opacity of each pixel
+// (0…255), read from a second, unflattened drawing so the flattened pixels (and the boards
+// they make) stay exactly as before; it is null when the image has no transparency.
 export function rasterize(img, maxDim, { flipX = false } = {}) {
   const iw = img.naturalWidth || img.width;
   const ih = img.naturalHeight || img.height;
@@ -50,5 +52,25 @@ export function rasterize(img, maxDim, { flipX = false } = {}) {
     ctx.scale(-1, 1);
   }
   ctx.drawImage(img, 0, 0, w, h);
-  return { imageData: ctx.getImageData(0, 0, w, h), width: w, height: h, href: canvas.toDataURL('image/png') };
+  return { imageData: ctx.getImageData(0, 0, w, h), alpha: alphaOf(img, w, h, flipX), width: w, height: h, href: canvas.toDataURL('image/png') };
+}
+
+function alphaOf(img, w, h, flipX) {
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (flipX) {
+    ctx.translate(w, 0);
+    ctx.scale(-1, 1);
+  }
+  ctx.drawImage(img, 0, 0, w, h);
+  const { data } = ctx.getImageData(0, 0, w, h);
+  const alpha = new Uint8ClampedArray(w * h);
+  let opaque = true;
+  for (let i = 0; i < alpha.length; i++) {
+    alpha[i] = data[i * 4 + 3];
+    if (alpha[i] < 255) opaque = false;
+  }
+  return opaque ? null : alpha;
 }

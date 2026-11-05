@@ -54,7 +54,7 @@ image ─► src/image      grayscale, blur, tone thresholds (k-means), marching
       ─► src/render     svg2d.js (2D, realistic + KiCad-style layers), parts.js (part
                          drawings), viewer2d.js (pan/zoom/drag), viewer3d.js (Three.js)
       ─► src/export     gerber.js (RS-274X X2 + Excellon), kicad.js (KiCad 8 project),
-                         zip.js, download.js
+                         glb.js (3D model), zip.js, download.js
 ```
 
 The generator never draws; renderers and exporters only read the board model. New output
@@ -74,6 +74,9 @@ Key files:
 | `src/gen/copperIndex.js` | spatial index of one side's copper, used to place the other side's vias |
 | `src/board/nets.js` | gives every track, via, pad and zone a net (touching copper shares one); splits zones into islands |
 | `src/export/kicad.js` | `.kicad_pcb` (footprints, tracks, vias, zones, mask openings, silk, outline), `.kicad_pro` (net class, rules, DRC severities), `.kicad_dru` (fine-pitch rules) |
+| `src/export/glb.js` | 3D model export: `boardModel` from viewer3d.js (faces exactly on the slab, which drops its caps: files have no polygon offset), turned to glTF's Y-up metres, centred, written by `GLTFExporter`; parts follow the *Components* chip |
+| `src/batch.js` | batch ZIP: reads images + CSV (`readBatch`), result files (`outputFiles`); the UI half is the batch section at the end of `main.js` |
+| `src/export/unzip.js` | ZIP reader (stored + deflated, via `DecompressionStream`) |
 | `src/board/footprints.js` | footprint library (IPC-ish land patterns) |
 | `src/board/strokeFont.js` | single-stroke font; silkscreen text everywhere (Gerber has no fonts) |
 | `src/main.js` | UI wiring: steps, 1/2 layers and side panels, project save/open, exports, 2D/3D tabs, board side switch |
@@ -124,13 +127,45 @@ and its own copy of the image/tone/texture settings (`SIDE_KEYS`); everything el
   Each side's `mirror` setting ("Mirror image") flips its image once more, also at
   rasterising (`rasterizeSide` in main.js), so the tone map, board and source overlay follow.
   The bottom image is centred on the top image.
-- The outline is `rect`, `contour` (top shape), `contour-bottom` or `contour-union`; the other
-  side's art is clipped to a followed shape so nothing hangs off the board.
+- The outline is `rect`, `contour` (top shape), `contour-bottom`, `contour-union` (grown by
+  `margin`, round joins) or `alpha` (the top image's opaque area *as the outline itself*:
+  `opaqueShape` in generate.js, no margin, no snapping, sharp corners restored by
+  `sharpenCorners`, cut-outs kept). With `alpha` the art keeps `inset` from the edge and copper
+  tones at least `EDGE_CLEARANCE`. Every side's art is clipped to a followed shape so nothing
+  hangs off the board.
+- `rasterize` returns `alpha` (null for opaque images) from a second, unflattened drawing;
+  the flattened grey stays exactly as before so old projects keep their boards.
 - Components are top-only for now. Which parts go on the board is the user's part list
   (`partList: [{ footprint, count }]`, edited by the `partlist` control in controls.js);
   placement spots are still random (seeded) and parts can be dragged.
 - Renderers draw one side at a time (`renderSVG(..., { side, mirror })`); Gerber writes
   F_/B_ copper, mask and silkscreen; 3D paints both faces.
+
+### Batch
+
+The Batch step takes a ZIP of images, usually with a CSV. The real-world case is the owner's
+Muqarnas app (`../Muqarnas`): *Batch download PNGs* gives one transparent PNG per panel,
+`parts.csv` (`id, file, piece, print as is, print flipped, width cm, height cm, dpi, source, crc32`)
+and `README.txt`; its *Batch upload* (`src/batch.js` there) reads our result back. What that app
+needs, so don't change these casually:
+
+- **Every input file stays byte-identical under its own name** (only `__MACOSX` and dot files are
+  dropped). Muqarnas compares each PNG's checksum with `parts.csv`, and a match means "unchanged,
+  leave it". So the PNGs and the CSV go back as they came, and `README.txt` too.
+- **Models are named after their image**: `VS-T1-S1-R__x6+6flip.png` → `VS-T1-S1-R__x6+6flip.glb`.
+  It matches panels by the ID at the start of the name, and the extension makes it a model.
+- **It stretches a model's footprint to the PNG's frame** and takes the thinnest axis as depth.
+  Our GLB (flat, Y up, top of the picture towards -Z) is its `y` frame, so art lands the right
+  way up. `width cm` sets the board's real size, so traces are the same width on every panel;
+  *Panel size* scales them all.
+
+How it works: all panels use the settings on screen (`currentSettings`), including the
+thresholds, so one colour gets one texture everywhere. *Auto thresholds* split the pixels of all
+panels together (`batch.grays`). Only the size and moved parts belong to a panel. Opening a batch
+sets the outline to `alpha` if any image has transparency, and clears undo. `panelBoard` makes a
+board the way `run()` does, and caches it by settings, so previews and the export share work. The
+grid redraws on entering the step, one panel at a time (`token` cancels an older run). `batchSized`
+is a side param that isn't a setting: it hides *Image width* while the CSV decides the size.
 
 ### Tone layers
 
@@ -177,6 +212,10 @@ version produced shorts:
   clearance from bigger ones. Thermal vias under a QFN pad used to leave a pour diamond
   0.11 mm from the rest.
 - Pads inside one footprint may be closer than `clearance` (0.5 mm QFN), as on real boards.
+- Copper keeps `EDGE_CLEARANCE` (0.3 mm, `params.js`, also KiCad's `min_copper_edge_clearance`)
+  from the outline, cut-outs included; `npm run check` verifies it on every board. Margins
+  give it for free; the `alpha` outline (no margin) clips copper tones to the shape shrunk by
+  `max(inset, EDGE_CLEARANCE)`.
 - Maze links are tested at ten points along their length, not just the midpoint: a link
   could cut across the keep-out notch of a via on the other side (maze tracks are `fixed`,
   so repair never trims them).
@@ -219,6 +258,9 @@ There are no UI tests. What has worked:
 
 - The shell on the owner's Mac is **zsh**: `set -- $var` does not split words. Use bash
   scripts or arrays for test matrices (a broken loop once silently re-ran one case).
+- `traceContours` puts boundaries on pixel edges (pixel i spans i…i+1), not pixel centres.
+- Outlines can have holes (a PNG's cut-outs): consumers treat `board.outline` as even-odd
+  loops; the 3D slab groups them with `islands`.
 - CSS selectors: `[data-tab=3d]` is invalid (unquoted value starting with a digit); quote it.
 - `.row { display: grid }` beats the `hidden` attribute; there is a global
   `[hidden] { display: none !important }`.
@@ -275,6 +317,7 @@ ones from `DEFAULTS`, so old projects keep opening as parameters are added.
 - [x] Two layers: an image per side, through-via rules, outline from top/bottom/union shape
 - [x] KiCad export (tracks with nets, vias, footprints, zones, mask openings, silk, outline,
       net class + DRC severities in `.kicad_pro`, fine-pitch rules in `.kicad_dru`)
+- [x] Follow-transparency outline, 3D model export (GLB), batch ZIP → 3D ZIP
 - [ ] Open a KiCad export in real KiCad 8/9 and run its DRC (`kicad-cli pcb drc`); KiCad
       isn't installed on the owner's Mac yet
 - [ ] Upload a real Gerber ZIP to JLCPCB/PCBWay and check their viewer; order a test board
