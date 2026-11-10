@@ -42,8 +42,15 @@ export function parseCsv(text) {
   return rows;
 }
 
-// What the CSV says per image name: { id, piece, widthMm }. Columns are found by name, and
-// any of them may be missing.
+// How many copies an image's name asks for: "LW__x6.png" is 6, "VS__x6+6flip.png" is 6 as
+// they are and 6 mirrored.
+function countsInName(file) {
+  const m = /__x(\d+)(?:\+(\d+)flip)?/i.exec(file);
+  return m ? { asIs: Number(m[1]), flipped: Number(m[2] ?? 0) } : { asIs: 1, flipped: 0 };
+}
+
+// What the CSV says per image name: { id, piece, widthMm, asIs?, flipped? }. Columns are found
+// by name, and any of them may be missing.
 function csvInfo(text) {
   const [head, ...rows] = parseCsv(text);
   if (!head) return new Map();
@@ -54,11 +61,13 @@ function csvInfo(text) {
   const id = col('id');
   const piece = col('piece', 'place', 'name');
   const cm = col('width cm'), mm = col('width mm');
+  const asIs = col('print as is', 'count', 'qty', 'quantity'), flipped = col('print flipped');
+  const count = (r, c) => (c >= 0 && r[c] !== '' && Number.isFinite(Number(r[c])) ? Number(r[c]) : undefined);
   const info = new Map();
   for (const r of rows) {
     if (!r[file]) continue;
     const width = mm >= 0 ? Number(r[mm]) : cm >= 0 ? Number(r[cm]) * 10 : 0;
-    info.set(baseName(r[file]), { id: r[id], piece: r[piece], widthMm: width > 0 ? width : null });
+    info.set(baseName(r[file]), { id: r[id], piece: r[piece], widthMm: width > 0 ? width : null, asIs: count(r, asIs), flipped: count(r, flipped) });
   }
   return info;
 }
@@ -68,14 +77,26 @@ function csvInfo(text) {
 // `missing` the files the CSV lists that aren't in the ZIP.
 export async function readBatch(buffer) {
   const entries = (await unzip(buffer)).filter((e) => !JUNK.test(e.name));
-  const csv = entries.find((e) => /\.csv$/i.test(e.name));
-  const info = csv ? csvInfo(new TextDecoder().decode(csv.bytes)) : new Map();
+  // A ZIP can hold other tables too: the CSV to use is the first that lists files.
+  const tables = entries.filter((e) => /\.csv$/i.test(e.name)).map((e) => ({ name: e.name, info: csvInfo(new TextDecoder().decode(e.bytes)) }));
+  const csv = tables.find((t) => t.info.size);
+  const info = csv?.info ?? new Map();
   const panels = entries
     .filter((e) => IMAGE.test(e.name))
     .map((e) => {
       const file = baseName(e.name);
       const row = info.get(file);
-      return { path: e.name, file, bytes: e.bytes, id: row?.id || stem(file).split('__')[0], piece: row?.piece ?? '', widthMm: row?.widthMm ?? null };
+      const named = countsInName(file);
+      return {
+        path: e.name,
+        file,
+        bytes: e.bytes,
+        id: row?.id || stem(file).split('__')[0],
+        piece: row?.piece ?? '',
+        widthMm: row?.widthMm ?? null,
+        asIs: row?.asIs ?? named.asIs,
+        flipped: row?.flipped ?? named.flipped,
+      };
     });
   if (!panels.length) throw new Error('there are no PNG images in it');
   const order = [...info.keys()];
@@ -96,4 +117,19 @@ export function outputFiles(entries, models) {
     if (models.has(e.name)) files[modelPath(e.name)] = models.get(e.name);
   }
   return files;
+}
+
+const csvCell = (v) => `"${String(v).replace(/"/g, '""')}"`;
+
+// sheets: [{ placements }] with items { panel, flipped, board }, a row per piece, coordinates of its top-left corner on the sheet.
+export function sheetsCsv(sheets, prints) {
+  const head = ['sheet', 'prints of this sheet', 'id', 'file', 'piece', 'variant', 'x mm', 'y mm', 'rotation', 'width mm', 'height mm'];
+  const rows = sheets.flatMap(({ placements }, s) =>
+    placements.map(({ item, rot, x, y }) => {
+      const { panel, flipped, board } = item;
+      const [w, h] = rot % 180 ? [board.height, board.width] : [board.width, board.height];
+      return [s + 1, prints, panel.id, panel.file, panel.piece, flipped ? 'flipped' : 'as is', x.toFixed(2), y.toFixed(2), rot, w.toFixed(1), h.toFixed(1)];
+    }),
+  );
+  return [head, ...rows].map((r) => r.map(csvCell).join(',')).join('\n') + '\n';
 }

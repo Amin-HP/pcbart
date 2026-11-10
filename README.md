@@ -107,6 +107,23 @@ A CSV needs a `file` column; `id`, `piece` (or `place`) and `width cm` (or `widt
 they are there. With a width, a panel is made at that real size, so traces match across panels;
 *Panel size* scales them all. Without one, panels use the *Image width* setting.
 
+### Sheets
+
+The **Sheets** view in the Batch step arranges everything on boards to order. Each panel's counts
+come from the CSV (`print as is`, `print flipped`) or its name (`__x6+6flip`), and you can edit
+them on its card. Set **Prints of each sheet**, the number of copies you order of each sheet: with
+5 prints, a panel you need 6 of goes on twice. Pieces are nested by their real shape and turned in
+90° steps, with a milled gap, a frame and tabs holding them.
+
+**Export sheets (ZIP)** gives, per sheet, a Gerber ZIP ready to upload, a KiCad project and an SVG,
+plus `sheets.csv` listing where every piece went. Flipped pieces are generated from the mirrored
+image, so they are not exact mirrors. Pieces narrower than 2 mm can't be milled and are left out;
+the status line lists them. Tabs are solid: cut them with snips or a saw.
+
+To order at JLCPCB, unzip the sheets ZIP and upload each `…-sheet-N-gerbers.zip` on its own. Check the
+quote first: JLCPCB counts every piece that can be cut apart as a separate design and charges for
+each one, and a sheet full of different panels can have dozens.
+
 ## How it works
 
 ```

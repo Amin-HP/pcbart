@@ -120,12 +120,21 @@
                 <span class="row-head"><span>Panel size</span><output id="batch-scale-out"></output></span>
                 <input id="batch-scale" type="range" min="10" max="200" step="5" value="100" />
               </label>
+              <div id="sheet-controls"></div>
               <p id="batch-note" class="note">A ZIP of PNGs and, if you have one, a CSV with a <b>file</b> column. Tune one panel; every panel gets the same settings. The download is the same ZIP, names untouched, with a <b>.glb</b> next to each image.</p>
             </div>
           </details>
         </aside>
         <main id="batch-stage" class="drop-target">
+          <div id="batch-toolbar" hidden>
+            <div class="segmented" id="batch-view">
+              <button type="button" data-view="panels" class="active">Panels</button>
+              <button type="button" data-view="sheets">Sheets</button>
+            </div>
+            <span id="batch-summary"></span>
+          </div>
           <div id="batch-grid"></div>
+          <div id="batch-sheets" hidden></div>
           <p id="batch-empty" class="placeholder">Open or drop a ZIP of PNGs</p>
           <div id="batch-progress" hidden><i></i></div>
           <button id="batch-export" class="btn primary update stage-action" type="button" disabled>Export all as 3D (ZIP)</button>

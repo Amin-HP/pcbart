@@ -12,7 +12,8 @@ import { fabricationFiles } from './export/gerber.js';
 import { kicadFiles } from './export/kicad.js';
 import { zip } from './export/zip.js';
 import { download } from './export/download.js';
-import { readBatch, outputFiles } from './batch.js';
+import { readBatch, outputFiles, sheetsCsv } from './batch.js';
+import { planSheets, buildSheet, sheetUse } from './gen/sheet.js';
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
@@ -661,7 +662,7 @@ function setStep(step) {
     refit = true; // the viewer was hidden, so fit it to its real size now
     draw();
   } else viewer3d?.stop();
-  if (step === 'batch') refreshPreviews();
+  if (step === 'batch') refreshBatchView();
 }
 
 for (const b of $$('.steps button')) b.addEventListener('click', () => setStep(b.dataset.step));
@@ -818,16 +819,20 @@ function currentSettings() {
   return { board: { ...state, layers: 1 }, top: { ...sides.top.params }, bottom: { ...sides.bottom.params } };
 }
 
-async function panelBoard(panel, settings) {
+// A flipped panel is a board of its own, generated from the mirrored image: a printed board
+// can't be turned over, and mirroring the finished art would mirror the parts' footprints.
+async function panelBoard(panel, settings, flipped = false) {
   const { maskColor: _m, finish: _f, ...board } = settings.board;
-  const key = JSON.stringify([board, { ...settings.top, artWidth: 0, batchSized: false }, widthOf(panel, settings.top), placementOf(panel)]);
-  if (panel.made?.key === key) return panel.made.board;
+  const moved = flipped ? {} : placementOf(panel);
+  const key = JSON.stringify([board, { ...settings.top, artWidth: 0, batchSized: false }, widthOf(panel, settings.top), moved]);
+  const slot = flipped ? 'madeFlipped' : 'made';
+  if (panel[slot]?.key === key) return panel[slot].board;
   const image = await loadImageUrl(panel.url, panel.file);
-  const source = rasterize(image, settings.top.workRes, { flipX: !!settings.top.mirror });
+  const source = rasterize(image, settings.top.workRes, { flipX: !!settings.top.mirror !== flipped });
   const top = { ...settings.top, artWidth: widthOf(panel, settings.top) };
-  const made = generate({ top: source, bottom: null }, settings.board, { top, bottom: settings.bottom }, placementOf(panel));
-  panel.made = { key, board: made.board };
-  panel.look = null; // the preview shows an older board
+  const made = generate({ top: source, bottom: null }, settings.board, { top, bottom: settings.bottom }, moved);
+  panel[slot] = { key, board: made.board };
+  if (!flipped) panel.look = null; // the preview shows an older board
   return made.board;
 }
 
@@ -890,11 +895,12 @@ async function selectPanel(panel, options = {}) {
 }
 
 function panelCard(panel) {
-  const card = document.createElement('button');
-  card.type = 'button';
+  const card = document.createElement('div');
   card.className = 'batch-card';
-  const thumb = document.createElement('span');
+  const thumb = document.createElement('button');
+  thumb.type = 'button';
   thumb.className = 'thumb';
+  thumb.title = 'Tune this panel';
   const img = new Image();
   img.alt = '';
   img.src = panel.url;
@@ -906,8 +912,22 @@ function panelCard(panel) {
   piece.title = panel.file;
   const size = document.createElement('small');
   size.className = 'size';
-  card.append(thumb, id, piece, size);
-  card.addEventListener('click', async () => {
+  const counts = document.createElement('div');
+  counts.className = 'counts';
+  for (const [key, label] of [['asIs', 'As is'], ['flipped', 'Flipped']]) {
+    const field = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = 0;
+    input.value = panel[key];
+    input.addEventListener('change', () => {
+      panel[key] = input.value = Math.max(0, Math.round(Number(input.value) || 0));
+    });
+    field.append(label, input);
+    counts.append(field);
+  }
+  card.append(thumb, id, piece, size, counts);
+  thumb.addEventListener('click', async () => {
     if (panel !== batch.current) await selectPanel(panel);
     setStep('board');
   });
@@ -934,6 +954,8 @@ async function openBatch(file) {
       try {
         const image = await loadImageUrl(blobUrl, panel.file);
         panel.url = imageToDataUrl(image);
+        const iw = image.naturalWidth, ih = image.naturalHeight;
+        panel.longest = (panel.widthMm ?? sides.top.params.artWidth) * Math.max(1, ih / iw);
         const small = rasterize(image, 128);
         grays.push(opaquePixels(toGray(small.imageData), small.alpha));
         transparent ||= !!small.alpha;
@@ -948,8 +970,13 @@ async function openBatch(file) {
     $('#batch-name').textContent = `${file.name} · ${panels.length} image${panels.length > 1 ? 's' : ''}${csv ? ` · ${csv}` : ''}`;
     $('#batch-grid').replaceChildren(...panels.map((p) => (p.card = panelCard(p))));
     $('#batch-empty').hidden = true;
+    $('#batch-toolbar').hidden = false;
     $('#batch-export').disabled = false;
+    $('#batch-sheets').replaceChildren();
     $('#batch-panel').replaceChildren(...panels.map((p) => new Option(p.id, p.path)));
+    // The sheet has to take the biggest piece, frame and milled gap included.
+    const room = Math.ceil(Math.max(...panels.map((p) => p.longest * batch.scale)) + 2 * (sheetOptions.rim + sheetOptions.gap) + 1);
+    for (const key of ['width', 'height']) sheetControls.set(key, Math.max(200, Math.ceil(room / 10) * 10));
     const sized = panels.some((p) => p.widthMm);
     $('#batch-scale-row').hidden = !sized;
     $('#batch-scale').value = 100;
@@ -965,6 +992,7 @@ async function openBatch(file) {
     }
     await selectPanel(panels[0], { keepTones: false });
     clearHistory();
+    setBatchView('panels');
     setStep('batch');
   } catch (err) {
     console.error(err);
@@ -987,13 +1015,196 @@ $('#batch-scale').addEventListener('input', (e) => {
   if (batch.current?.widthMm) sides.top.controls.set('artWidth', widthOf(batch.current));
   markPending();
 });
-$('#batch-scale').addEventListener('change', refreshPreviews);
+$('#batch-scale').addEventListener('change', refreshBatchView);
+
+// ---- sheets ------------------------------------------------------------
+
+// Laid out on demand: the Sheets view makes every board it needs (the flipped ones are
+// extra), nests them, and keeps the result until a setting or a count changes.
+const sheetOptions = { width: 200, height: 200, gap: 2, rim: 5, prints: 5, trim: true };
+const sheetControls = buildControls(
+  () => $('#sheet-controls'),
+  [{
+    title: 'Sheets',
+    params: [
+      { key: 'prints', label: 'Prints of each sheet', type: 'range', min: 1, max: 50, step: 1 },
+      { key: 'width', label: 'Sheet width', type: 'range', min: 50, max: 600, step: 10, unit: 'mm' },
+      { key: 'height', label: 'Sheet height', type: 'range', min: 50, max: 600, step: 10, unit: 'mm' },
+      { key: 'trim', label: 'Trim each sheet to its pieces', type: 'checkbox' },
+      { key: 'gap', label: 'Gap between pieces', type: 'range', min: 1.5, max: 6, step: 0.5, unit: 'mm' },
+      { key: 'rim', label: 'Frame width', type: 'range', min: 3, max: 20, step: 1, unit: 'mm' },
+    ],
+  }],
+  sheetOptions,
+  () => {},
+);
+for (const input of $$('#sheet-controls input')) input.addEventListener('change', () => refreshBatchView());
+
+let batchView = 'panels';
+
+function setBatchView(name) {
+  batchView = name;
+  for (const b of $$('#batch-view button')) b.classList.toggle('active', b.dataset.view === name);
+  $('#batch-grid').hidden = name !== 'panels';
+  $('#batch-sheets').hidden = name !== 'sheets';
+  $('#sheet-controls').hidden = name !== 'sheets';
+  $('#batch-summary').textContent = '';
+  $('#batch-export').textContent = exportLabel();
+}
+const exportLabel = () => (batchView === 'sheets' ? 'Export sheets (ZIP)' : 'Export all as 3D (ZIP)');
+
+for (const b of $$('#batch-view button')) {
+  b.addEventListener('click', () => {
+    setBatchView(b.dataset.view);
+    refreshBatchView();
+  });
+}
+
+function refreshBatchView() {
+  return batchView === 'sheets' ? refreshSheets() : refreshPreviews();
+}
+
+// Plans and builds the sheets for the current settings and counts, or returns the ones
+// already made. Null if a newer call took over. Reports progress in the status line.
+async function makeSheets(token) {
+  const settings = currentSettings();
+  const wanted = batch.panels.flatMap((panel) => [
+    ...(panel.asIs ? [{ panel, flipped: false, need: panel.asIs }] : []),
+    ...(panel.flipped ? [{ panel, flipped: true, need: panel.flipped }] : []),
+  ]);
+  const items = [];
+  for (const [n, w] of wanted.entries()) {
+    setStatus(`Making boards for the sheets… ${n + 1} of ${wanted.length}`, false);
+    await pause();
+    if (token !== batch.token) return null;
+    items.push({ ...w, key: `${w.panel.path}/${w.flipped}`, board: await panelBoard(w.panel, settings, w.flipped) });
+  }
+  const key = JSON.stringify([items.map((i) => [i.key, i.need, i.panel[i.flipped ? 'madeFlipped' : 'made'].key]), sheetOptions]);
+  if (batch.sheets?.key === key) return batch.sheets;
+  setStatus('Arranging pieces on sheets…', false);
+  await pause();
+  if (token !== batch.token) return null;
+  const plan = planSheets(items, sheetOptions);
+  const sheets = [];
+  for (const [s, { placements, width, height }] of plan.sheets.entries()) {
+    setStatus(`Building sheet ${s + 1} of ${plan.sheets.length}…`, false);
+    await pause();
+    if (token !== batch.token) return null;
+    const label = `${batch.name} sheet ${s + 1} of ${plan.sheets.length}`;
+    const size = { width, height };
+    sheets.push({ placements, ...size, board: buildSheet(placements, { ...size, gap: sheetOptions.gap }, label), use: sheetUse(placements, size) });
+  }
+  const options = { ...sheetOptions };
+  const need = items.reduce((sum, i) => (plan.thin.includes(i) ? sum : sum + i.need), 0);
+  batch.sheets = { key, sheets, options, unfit: plan.unfit, thin: plan.thin, pieces: plan.pieces, spare: plan.pieces * options.prints - need, wanted: need };
+  return batch.sheets;
+}
+
+async function refreshSheets() {
+  if (!batch) return;
+  const token = ++batch.token;
+  $('#batch-sheets').classList.add('busy');
+  const out = await makeSheets(token).catch((err) => {
+    console.error(err);
+    setStatus(`Could not make the sheets: ${err.message}`, true);
+    return null;
+  });
+  if (!out || token !== batch.token) return;
+  $('#batch-sheets').classList.remove('busy');
+  const layers = { ...view.layers, source: false, shape: false };
+  const cards = [];
+  for (const [s, sheet] of out.sheets.entries()) {
+    if (sheet.url && sheet.look === JSON.stringify([state.maskColor, state.finish, layers])) {
+      cards.push(sheet.card);
+      continue;
+    }
+    setStatus(`Drawing sheet ${s + 1} of ${out.sheets.length}…`, false);
+    await pause();
+    if (token !== batch.token) return;
+    const { board } = sheet;
+    const k = Math.min(1800 / board.width, 1800 / board.height);
+    const svg = renderSVG(board, { mode: 'real', layers, finish: state.finish, maskColor: state.maskColor, forExport: true, side: 'top', mirror: false, pixelSize: [Math.round(board.width * k), Math.round(board.height * k)] });
+    URL.revokeObjectURL(sheet.url);
+    sheet.url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+    sheet.look = JSON.stringify([state.maskColor, state.finish, layers]);
+    sheet.card = sheetCard(sheet, s, out);
+    cards.push(sheet.card);
+  }
+  $('#batch-sheets').replaceChildren(...cards);
+  const { options } = out;
+  const count = out.sheets.length;
+  const summary = `${count} sheet${count === 1 ? '' : 's'} × ${options.prints} print${options.prints === 1 ? '' : 's'} · ${out.pieces} pieces on the sheets make ${out.pieces * options.prints} · you need ${out.wanted}, ${out.spare} spare`;
+  $('#batch-summary').textContent = summary;
+  const loose = out.sheets.flatMap((s) => s.board.loose).length;
+  const problems = [
+    out.unfit.length && `too big for this sheet: ${out.unfit.map(itemName).join(', ')}`,
+    out.thin.length && `too thin to mill, left out: ${out.thin.map(itemName).join(', ')}`,
+    loose && `${loose} piece${loose > 1 ? 's' : ''} without a tab`,
+  ].filter(Boolean);
+  setStatus(problems.length ? `⚠ ${problems.join(' · ')}` : `${summary}`, problems.length > 0);
+}
+
+const itemName = (item) => `${item.panel.id}${item.flipped ? ' flipped' : ''}`;
+
+function sheetCard(sheet, s, out) {
+  const card = document.createElement('button');
+  card.type = 'button';
+  card.className = 'sheet-card';
+  card.title = 'Click for a bigger view';
+  const img = new Image();
+  img.alt = `Sheet ${s + 1}`;
+  img.src = sheet.url;
+  const title = document.createElement('b');
+  title.textContent = `Sheet ${s + 1} of ${out.sheets.length}`;
+  const info = document.createElement('small');
+  info.textContent = `${sheet.placements.length} pieces · ${Math.round(sheet.use * 100)} % of the sheet · ${sheet.width} × ${sheet.height} mm`;
+  card.append(img, title, info);
+  card.addEventListener('click', () => card.classList.toggle('wide'));
+  return card;
+}
+
+// One ZIP per sheet, ready to upload to a fab, its KiCad project and drawing, and a list of
+// what went where. It's a separate download from the 3D ZIP: this one is for the fab.
+async function exportSheets(job) {
+  const token = ++batch.token;
+  const out = await makeSheets(token);
+  if (!out || job.cancelled) return setStatus('Export cancelled, nothing was downloaded', false);
+  const files = {};
+  const name = batch.name;
+  for (const [s, { board }] of out.sheets.entries()) {
+    setStatus(`Writing sheet ${s + 1} of ${out.sheets.length}…`, false);
+    await pause();
+    if (job.cancelled) return setStatus('Export cancelled, nothing was downloaded', false);
+    const sheetName = `${slug(name)}-sheet-${s + 1}`;
+    files[`${sheetName}-gerbers.zip`] = zip(fabricationFiles(board, sheetName));
+    files[`${sheetName}-kicad.zip`] = zip(kicadFiles(board, sheetName));
+    files[`${sheetName}.svg`] = renderSVG(board, { mode: 'real', layers: { ...view.layers, source: false, shape: false }, finish: state.finish, maskColor: state.maskColor, forExport: true, side: 'top', mirror: false });
+  }
+  files['sheets.csv'] = sheetsCsv(out.sheets, out.options.prints);
+  const result = zip(files);
+  download(`${name}-sheets.zip`, result, 'application/zip');
+  setStatus(`Exported ${name}-sheets.zip · ${out.sheets.length} sheets to print ${out.options.prints} times each · ${(result.length / 1e6).toFixed(1)} MB`, false);
+}
 
 // Turns every panel into a model with the settings as they were when it started. The
 // download holds the input's files as they came, plus a model per image.
 $('#batch-export').addEventListener('click', async () => {
   if (batch.job) {
     batch.job.cancelled = true;
+    return;
+  }
+  if (batchView === 'sheets') {
+    const job = (batch.job = { cancelled: false });
+    $('#batch-export').textContent = 'Cancel';
+    try {
+      await exportSheets(job);
+    } catch (err) {
+      console.error(err);
+      setStatus(`Export failed: ${err.message}`, true);
+    } finally {
+      batch.job = null;
+      $('#batch-export').textContent = exportLabel();
+    }
     return;
   }
   const job = (batch.job = { cancelled: false });
@@ -1034,7 +1245,7 @@ $('#batch-export').addEventListener('click', async () => {
   } finally {
     batch.job = null;
     bar.hidden = true;
-    button.textContent = 'Export all as 3D (ZIP)';
+    button.textContent = exportLabel();
   }
 });
 

@@ -5,7 +5,8 @@
 //  - everything stays inside the board outline, copper at least EDGE_CLEARANCE from it,
 //  - a PNG's transparency outline keeps the image's sharp corners,
 //  - the KiCad export parses and matches the board model,
-//  - a batch ZIP comes back with every original file untouched and a model per image.
+//  - a batch ZIP comes back with every original file untouched and a model per image,
+//  - sheets hold the right counts, keep pieces attached and check like any other board.
 // Exits with code 1 if any board has a violation.
 //
 //   npm run check
@@ -15,6 +16,8 @@ import { kicadFiles } from '../src/export/kicad.js';
 import { zip } from '../src/export/zip.js';
 import { unzip } from '../src/export/unzip.js';
 import { readBatch, outputFiles, parseCsv } from '../src/batch.js';
+import { planSheets, buildSheet } from '../src/gen/sheet.js';
+import { islands } from '../src/geom/clip.js';
 
 // ---- synthetic images ------------------------------------------------------
 
@@ -413,6 +416,7 @@ async function checkBatch() {
     'A-2__x6.png': bytes(1, 2, 3),
     'B-1__x6+6flip.png': bytes(4, 5),
     'extra.png': bytes(6),
+    'dimensions.csv': '"size","cm"\n"whole","30"\n', // a table that lists no files comes first
     'parts.csv': csv,
     'README.txt': 'read me',
     '.DS_Store': bytes(0),
@@ -423,6 +427,7 @@ async function checkBatch() {
   expect(batch.panels.map((p) => p.file).join() === 'B-1__x6+6flip.png,A-2__x6.png,extra.png', `panel order ${batch.panels.map((p) => p.file)}`);
   const [b1, a2, extra] = batch.panels;
   expect(b1.id === 'B-1' && b1.piece === 'Wall, "left"' && b1.widthMm === 164, `CSV row ${JSON.stringify([b1.id, b1.piece, b1.widthMm])}`);
+  expect(b1.asIs === 6 && b1.flipped === 6 && a2.asIs === 6 && a2.flipped === 0 && extra.asIs === 1 && extra.flipped === 0, 'copies from the name');
   expect(extra.id === 'extra' && extra.widthMm === null, 'an image the CSV does not list');
   expect(batch.missing.join() === 'gone.png', `missing ${batch.missing}`);
   expect(!batch.entries.some((e) => /DS_Store|__MACOSX/.test(e.name)), 'junk files kept');
@@ -432,16 +437,61 @@ async function checkBatch() {
   const got = Object.fromEntries(out.map((e) => [e.name, e.bytes]));
   const same = (a, b) => a && b && a.length === b.length && a.every((v, i) => v === b[i]);
   const enc = new TextEncoder();
-  for (const name of ['A-2__x6.png', 'B-1__x6+6flip.png', 'extra.png', 'parts.csv', 'README.txt']) {
+  for (const name of ['A-2__x6.png', 'B-1__x6+6flip.png', 'extra.png', 'dimensions.csv', 'parts.csv', 'README.txt']) {
     const want = typeof input[name] === 'string' ? enc.encode(input[name]) : input[name];
     expect(same(got[name], want), `${name} changed in the result`);
   }
   expect(same(got['B-1__x6+6flip.glb'], bytes(7)), 'model named after its image');
   expect(same(got['A-2__x6.glb'], bytes(8)), 'an old model is replaced');
-  expect(out.length === 7, `${out.length} files in the result`);
+  expect(out.length === 8, `${out.length} files in the result`);
   expect(parseCsv('a,"b\nc"\n\n1,2').length === 2, 'CSV with a line break in a cell');
   await readBatch(zip({ 'a.txt': 'no images' }).buffer).then(() => bad.push('a ZIP without images was accepted'), () => {});
   return bad;
+}
+
+// ---- sheets --------------------------------------------------------------------
+
+// Pieces stay apart, on the sheet, attached; the counts come out right; and the sheet is
+// a board like any other (clearance, nets, edge, KiCad).
+function checkSheets(images) {
+  const bad = [];
+  const pieces = [
+    ['logo', { outline: 'alpha', artWidth: 60 }, 3],
+    ['badge', { outline: 'contour', artWidth: 50 }, 7],
+    ['cat', { parts: false, artWidth: 40 }, 1],
+  ];
+  const items = pieces.map(([image, params, need], n) => {
+    const p = { ...DEFAULTS, ...params };
+    const { board } = generate({ top: images[image] }, pick(p, false), { top: pick(p, true), bottom: pick(DEFAULTS, true) });
+    return { key: String(n), board, need };
+  });
+  const thin = { key: 'thin', need: 5, board: { ...items[0].board, width: 40, height: 1 } }; // left out, not squeezed in
+  const options = { width: 200, height: 150, gap: 2, rim: 5, prints: 2, trim: true };
+  const plan = planSheets([...items, thin], options);
+  if (plan.thin.length !== 1) bad.push(`${plan.thin.length} thin pieces reported`);
+  if (plan.unfit.length) bad.push(`${plan.unfit.length} did not fit`);
+  for (const item of items) {
+    const on = plan.sheets.flatMap((s) => s.placements).filter((p) => p.item === item).length;
+    if (on !== Math.ceil(item.need / options.prints)) bad.push(`${on} copies of a piece needing ${item.need}`);
+  }
+  for (const [s, { placements, width, height }] of plan.sheets.entries()) {
+    const board = buildSheet(placements, { width, height, gap: options.gap }, `sheet ${s + 1}`);
+    if (width > options.width || height > options.height) bad.push(`sheet ${s + 1} is ${width} × ${height}`);
+    if (board.loose.length) bad.push(`sheet ${s + 1}: ${board.loose.length} pieces loose`);
+    // Geometry, not the tab bookkeeping: everything has to be one piece of board.
+    if (islands(board.outline).length !== 1) bad.push(`sheet ${s + 1} falls apart into ${islands(board.outline).length} pieces`);
+    bad.push(...checkClearance(board, DEFAULTS.clearance, 'F'), ...checkNets(board), ...checkOutline(board), ...checkEdge(board), ...checkKicad(board));
+    const [x0, y0] = [Math.min(...board.outline.flat().map((q) => q[0])), Math.min(...board.outline.flat().map((q) => q[1]))];
+    if (Math.abs(x0) > 1e-6 || Math.abs(y0) > 1e-6) bad.push(`sheet ${s + 1} doesn't start at the corner`);
+    const outlines = placements.map((p, n) => {
+      const c = p.rot % 180 ? [p.item.board.height, p.item.board.width] : [p.item.board.width, p.item.board.height];
+      return { n, box: [p.x, p.y, p.x + c[0], p.y + c[1]] };
+    });
+    for (const a of outlines) {
+      if (a.box[0] < options.rim + options.gap - 1e-6 || a.box[1] < options.rim + options.gap - 1e-6 || a.box[2] > width - options.rim - options.gap + 1e-6 || a.box[3] > height - options.rim - options.gap + 1e-6) bad.push(`sheet ${s + 1} piece ${a.n} is in the frame`);
+    }
+  }
+  return { bad, sheets: plan.sheets.length, pieces: plan.pieces };
 }
 
 // ---- run -------------------------------------------------------------------------
@@ -486,5 +536,8 @@ for (const size of SIZES) {
 const batchBad = await checkBatch();
 console.log(`${batchBad.length ? 'FAIL' : 'ok  '} batch ZIP round trip${batchBad.length ? `: ${batchBad.join('; ')}` : ''}`);
 if (batchBad.length) failed++;
+const sheetResult = checkSheets(images);
+console.log(`${sheetResult.bad.length ? 'FAIL' : 'ok  '} sheets: ${sheetResult.pieces} pieces on ${sheetResult.sheets}${sheetResult.bad.length ? `\n      ${sheetResult.bad.length} violations, e.g. ${sheetResult.bad.slice(0, 4).join('; ')}` : ''}`);
+if (sheetResult.bad.length) failed++;
 console.log(failed ? `\n${failed} board(s) with violations` : '\nAll boards keep clearance, have connected nets, stay inside their outline and export to KiCad; batch ZIPs keep their files.');
 process.exit(failed ? 1 : 0);

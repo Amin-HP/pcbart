@@ -76,6 +76,7 @@ Key files:
 | `src/export/kicad.js` | `.kicad_pcb` (footprints, tracks, vias, zones, mask openings, silk, outline), `.kicad_pro` (net class, rules, DRC severities), `.kicad_dru` (fine-pitch rules) |
 | `src/export/glb.js` | 3D model export: `boardModel` from viewer3d.js (faces exactly on the slab, which drops its caps: files have no polygon offset), turned to glTF's Y-up metres, centred, written by `GLTFExporter`; parts follow the *Components* chip |
 | `src/batch.js` | batch ZIP: reads images + CSV (`readBatch`), result files (`outputFiles`); the UI half is the batch section at the end of `main.js` |
+| `src/gen/sheet.js` | sheets: `planSheets` (nesting on a grid), `buildSheet` (a board model with frame, milled gaps and tabs) |
 | `src/export/unzip.js` | ZIP reader (stored + deflated, via `DecompressionStream`) |
 | `src/board/footprints.js` | footprint library (IPC-ish land patterns) |
 | `src/board/strokeFont.js` | single-stroke font; silkscreen text everywhere (Gerber has no fonts) |
@@ -166,6 +167,34 @@ sets the outline to `alpha` if any image has transparency, and clears undo. `pan
 board the way `run()` does, and caches it by settings, so previews and the export share work. The
 grid redraws on entering the step, one panel at a time (`token` cancels an older run). `batchSized`
 is a side param that isn't a setting: it hides *Image width* while the CSV decides the size.
+
+### Sheets
+
+The Batch step's *Sheets* view lays pieces out on real boards for a fab (`gen/sheet.js`).
+
+- **Counts:** per panel, as-is and flipped, from the CSV's `print as is` / `print flipped`, else
+  from the name (`__x6+6flip`), else 1; editable on the card. A sheet is printed `prints` times
+  (fabs have a minimum, usually 5), so a piece needed `n` times goes on `ceil(n / prints)` times.
+- **Flipped pieces are their own board**, generated from the mirrored image, not a mirror of the
+  finished art: a board can't be turned over, and mirroring would mirror the parts' footprints. So
+  they aren't exact mirrors of the as-is piece, and moved parts don't carry over.
+- **Nesting** is first-fit on a grid of cells (0.5 mm or sheet/400), by real shape in four rotations,
+  biggest first. A cell is taken if it touches the piece grown by `gap / 2`, which guarantees the
+  gap; cut-outs in a piece aren't used for other pieces. *Trim* cuts each sheet down to its pieces.
+- **Sheet board:** pieces plus a frame (the sheet minus `gap` around all pieces; slivers and pockets
+  go) plus tabs. Each piece takes its shortest tab spots, then groups with no way to the frame are
+  bridged, using a narrow tab if needed. `npm run check` tests with geometry that a sheet is one
+  piece. Tabs are solid, with no mouse bites. Tabs must be wound positive: a clockwise one
+  cut a hole where it overlapped a piece, which put copper too close to the edge.
+- `placeBoard` prefixes nets (`P3_…`) and references (`P3.U1`), so a sheet is a normal board for
+  renderers, Gerber, KiCad and the checker. Pieces under `MIN_PIECE` (2 mm) are left out and reported.
+- **Fab cost (checked Nov 2026, not yet tried with an upload):** JLCPCB counts every piece that can
+  be separated (milled, V-cut or drilled apart) as a *different design* and charges per design; an
+  older JLCPCB article said $15.2 per design. A JLCPCB page also says customer panels may have at
+  most 10 designs. With the Muqarnas counts (4 + 4, 5 prints) every piece on a sheet is its own
+  design, so a 65-piece sheet is 65 designs. JLCPCB's free route for prototypes is one rectangular
+  outline with no tabs or slots (counted as one design, cut apart by hand). That "uncut sheet"
+  option was offered to the owner but isn't built.
 
 ### Tone layers
 
@@ -258,6 +287,10 @@ There are no UI tests. What has worked:
 
 - The shell on the owner's Mac is **zsh**: `set -- $var` does not split words. Use bash
   scripts or arrays for test matrices (a broken loop once silently re-ran one case).
+- **Test UI changes in `npm run dev` too, not only the build.** A top-level line in `main.js` that
+  uses a `const` declared further down throws in dev and stops the whole app from starting, while
+  the bundled build reorders it and works, so a preview test passes. Use hoisted `function`s for
+  anything top-level code refers to.
 - `traceContours` puts boundaries on pixel edges (pixel i spans i…i+1), not pixel centres.
 - Outlines can have holes (a PNG's cut-outs): consumers treat `board.outline` as even-odd
   loops; the 3D slab groups them with `islands`.
@@ -318,6 +351,8 @@ ones from `DEFAULTS`, so old projects keep opening as parameters are added.
 - [x] KiCad export (tracks with nets, vias, footprints, zones, mask openings, silk, outline,
       net class + DRC severities in `.kicad_pro`, fine-pitch rules in `.kicad_dru`)
 - [x] Follow-transparency outline, 3D model export (GLB), batch ZIP → 3D ZIP
+- [x] Sheets: per-panel counts, prints per sheet, true-shape nesting, frame + tabs, Gerber/KiCad per sheet
+- [ ] Mouse bites on tabs; an "uncut sheet" option (one rectangle, cut lines in silk) for JLCPCB's per-design fee
 - [ ] Open a KiCad export in real KiCad 8/9 and run its DRC (`kicad-cli pcb drc`); KiCad
       isn't installed on the owner's Mac yet
 - [ ] Upload a real Gerber ZIP to JLCPCB/PCBWay and check their viewer; order a test board
