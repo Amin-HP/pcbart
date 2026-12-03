@@ -77,6 +77,8 @@ Key files:
 | `src/export/glb.js` | 3D model export: `boardModel` from viewer3d.js (faces exactly on the slab, which drops its caps: files have no polygon offset), turned to glTF's Y-up metres, centred, written by `GLTFExporter`; parts follow the *Components* chip |
 | `src/batch.js` | batch ZIP: reads images + CSV (`readBatch`), result files (`outputFiles`); the UI half is the batch section at the end of `main.js` |
 | `src/gen/sheet.js` | sheets: `planSheets` (nesting on a grid), `buildSheet` (a board model with frame, milled gaps and tabs) |
+| `src/image/color.js` | colour mode: CIELAB, `colorLabels` (pixel → tone), `colorSamples` + `pickColors` (auto colours) |
+| `src/gen/mirror.js` | `mirrorBoard`: a finished board as its mirror image (flipped sheet pieces) |
 | `src/export/unzip.js` | ZIP reader (stored + deflated, via `DecompressionStream`) |
 | `src/board/footprints.js` | footprint library (IPC-ish land patterns) |
 | `src/board/strokeFont.js` | single-stroke font; silkscreen text everywhere (Gerber has no fonts) |
@@ -175,19 +177,57 @@ The Batch step's *Sheets* view lays pieces out on real boards for a fab (`gen/sh
 - **Counts:** per panel, as-is and flipped, from the CSV's `print as is` / `print flipped`, else
   from the name (`__x6+6flip`), else 1; editable on the card. A sheet is printed `prints` times
   (fabs have a minimum, usually 5), so a piece needed `n` times goes on `ceil(n / prints)` times.
-- **Flipped pieces are their own board**, generated from the mirrored image, not a mirror of the
-  finished art: a board can't be turned over, and mirroring would mirror the parts' footprints. So
-  they aren't exact mirrors of the as-is piece, and moved parts don't carry over.
+- **Flipped pieces** (*Flipped pieces* setting, `flipMode`): *Mirrored copy* (default) is the as-is
+  board mirrored by `mirrorBoard` (`gen/mirror.js`): copper, mask and silk art point for point; parts
+  can't be mirrored (pins would come out in the wrong order), so each is placed again at its
+  mirrored spot and turn `360 − rot` with its normal footprint. All footprints' pads are symmetric,
+  so the pads land where the mirror puts them; `npm run check` verifies that and runs the full checks
+  on mirrored boards. Nets are named again (`assignNets`) with the old track nets kept as input,
+  since they mark copper that touches on purpose. *Generated again* makes the flipped piece from the
+  mirrored image instead: valid, but its art isn't the as-is piece's, and moved parts don't carry over.
 - **Nesting** is first-fit on a grid of cells (0.5 mm or sheet/400), by real shape in four rotations,
-  biggest first. A cell is taken if it touches the piece grown by `gap / 2`, which guarantees the
-  gap; cut-outs in a piece aren't used for other pieces. *Trim* cuts each sheet down to its pieces.
-- **Sheet board:** pieces plus a frame (the sheet minus `gap` around all pieces; slivers and pockets
-  go) plus tabs. Each piece takes its shortest tab spots, then groups with no way to the frame are
-  bridged, using a narrow tab if needed. `npm run check` tests with geometry that a sheet is one
-  piece. Tabs are solid, with no mouse bites. Tabs must be wound positive: a clockwise one
-  cut a hole where it overlapped a piece, which put copper too close to the edge.
+  biggest first. A cell is taken if it touches the piece grown by `(2 gap + web) / 2`, which
+  guarantees a frame web between two milled gaps around every piece (the owner wanted each piece
+  in its own window, never hanging from another); cut-outs in a piece aren't used for other pieces.
+  Of each layout's first fit, the one that grows the sheet's used box least wins (then the lowest
+  bottom edge). *Trim* cuts each sheet down to its pieces. **Space is the spacing, not the
+  algorithm:** on the real Muqarnas panels (Dec 2026) the pieces cover ~40 % of a 200 mm sheet, but
+  grown by half of 7 mm (2 + 3 + 2) they take 93 % of the usable area. 45°/15° turns and shuffled
+  orders gained nothing, the box score a few percent. Defaults are now 1.6 mm gap + 2 mm web (the
+  owner's pick): 41 + 8 pieces instead of 31 + 18.
+- **Mirror twins** (*Keep flipped pieces beside their twin*, on by default): a panel's as-is and
+  flipped pieces are nested as one unit, side by side (`layouts`): the twin turned `360 − rot` is
+  the exact mirror image of the piece, so pairs read as an open book and Muqarnas halves often join
+  into one shape. Without this the owner couldn't find the flipped pieces at all: they land
+  anywhere, turned their own way, and their art differs. A pair too wide for any sheet falls back
+  to single pieces. *Show piece IDs* writes each piece's ID (⇆ = flipped) over the sheet preview
+  only, never on the board.
+- **Sheet board:** pieces plus a frame (the sheet minus `gap` around all pieces; slivers under
+  `MIN_FRAME` (1.2 mm, below the thinnest web) and pockets go: at 2 mm it ate the 2 mm webs between
+  twins; `npm run check` counts one frame window per piece, `stats.windows`) plus tabs. **One tab per side** (`sideTabs`): sides are runs between
+  corners (turns > 30° on the outline simplified to 0.2 mm), a side ≥ 7 mm gets a 5 mm tab in its
+  middle (one per 55 mm on long sides), slid along it when blocked, to the frame only. Fewer than
+  two: spread-out perimeter spots; a piece the frame can't reach is bridged to a neighbour, narrow
+  if needed. Numbers follow JLCPCB's mouse-bite guide (Dec 2026): tabs ≥ 5 mm, 5–8 holes of 0.6 mm,
+  0.3–0.4 mm between, a set every 50–60 mm, holes ⅓ into the board or on the gap's centreline. Tabs must be wound positive:
+  a clockwise one cut a hole where it overlapped a piece, which put copper too close to the edge.
+  `npm run check` tests with geometry that a sheet is one piece.
+- **Mouse bites** (`mouseBites`, on): 5 × 0.6 mm unplated holes per tab at 0.95 mm pitch, `biteOffset`
+  (*Bites away from piece*, 0.5 mm = the middle of a 1.6 mm gap) between the piece's edge and the holes,
+  capped 0.15 mm short of the frame (`biteGap`). They used to reach ⅓ into the piece for a flush
+  break; the owner found that chipped the pieces and files the nub flat instead. They are
+  `board.holes` (`{ x, y, drill, group }`): `-NPTH.drl` in Gerber, a `PCB_Art:MouseBite` footprint of
+  `np_thru_hole` pads per tab in KiCad (KiCad has no free NPTH), holes in the SVG and 3D. Copper keeps
+  `clearance` from them (`clearBites`, only needed when `biteOffset + EDGE_CLEARANCE < clearance`): a keep-out rectangle per tab, tracks cut **exactly**
+  (Cyrus–Beck, `cutPolyline`; Clipper's open-path clipping rounded and *reordered* points of tracks it
+  didn't even cut, which broke nets), vias dropped, pours notched, track mask openings remade. Then
+  `settle`: nets named again (a cut trace is two nets), `repairClearance` cuts back pieces now too
+  close (a trace that ran near itself), repeated until stable. Tab spots keep 1 mm from parts.
 - `placeBoard` prefixes nets (`P3_…`) and references (`P3.U1`), so a sheet is a normal board for
   renderers, Gerber, KiCad and the checker. Pieces under `MIN_PIECE` (2 mm) are left out and reported.
+- **What to upload:** the sheets bundle (`…-sheets.zip`) holds a ZIP per sheet plus KiCad, SVG and
+  CSV, so a fab finds no Gerbers in it ("couldn't load", Nov 2026). Each sheet card has a *Gerber ZIP*
+  button that downloads just that sheet's Gerbers, and the bundle carries a README saying so.
 - **Fab cost (checked Nov 2026, not yet tried with an upload):** JLCPCB counts every piece that can
   be separated (milled, V-cut or drilled apart) as a *different design* and charges per design; an
   older JLCPCB article said $15.2 per design. A JLCPCB page also says customer panels may have at
@@ -198,7 +238,8 @@ The Batch step's *Sheets* view lays pieces out on real boards for a fab (`gen/sh
 
 ### Tone layers
 
-The image is split into up to 4 tones (darkest first). With *Auto thresholds* (default)
+The image is split into up to 10 tones (`MAX_TONES` in params.js, darkest first; tones 1–4
+keep their old defaults, 5–10 get generated ones in `toneDefaults`). With *Auto thresholds* (default)
 the thresholds are k-means splits of the histogram, recomputed when the image, tones,
 invert, mirror or resolution change; moving a threshold turns auto off for that side.
 Inside a tone, textures follow the shading (`shadeOf`: the tone's band stretched to the
@@ -209,6 +250,52 @@ In the sidebar each tone is a card (`type: 'card'` in params.js) with a swatch i
 texture's `STYLE_COLORS`; the Textures section only shows settings a used texture needs. Each tone's **texture** decides which
 layers it uses: `traces`, `traces-masked`, `pour`, `pour-masked`, `grid`, `maze`,
 `via-rings`, `via-field`, `silk-hatch`, `silk-contour`, `silk-dots`, `bare`, `none`.
+
+**Angles per tone.** *Shape: 0°/45°/90° only* (`snap{i}`, on) snaps the tone's shape (`buildShape`
+→ `snapPolygon`); off, it keeps the image's own angles (`simplifyPolygon`), e.g. a copper border
+along a slanted PNG edge. *Tracks: 0°/45°/90° only* (`snapTracks{i}`, on; shown only with the shape
+free and a ring texture, `RING_STYLES` = traces, traces-masked, silk-contour) keeps the tracks
+octilinear inside a free shape: `insideOctilinear` (generate.js) fits an octilinear polygon *inside*
+the tone's free region (`fitInside` in geom/octilinear.js), rings and breaks are made in that exactly
+as on a snapped tone, and `cutToShape` cuts them at the free copper (`clipPolylines`) only as a
+safeguard. `fitInside` routes like a PCB designer: along the loop (resampled, direction over a
+±0.3 mm window) it lays runs in the nearest of the 8 directions, each on its innermost point; a run
+ends when the loop turns more than 30° from it (a 45° turn: curves become octagon-like, corners
+chamfered) or would leave the loop by more than `tol` = one ring pitch (a 45° jog to a parallel run).
+Edges on the board outline (`side.clippedTo`) are left alone, as on a snapped tone: the region is
+merged with everything outside the board before fitting. The fit is clipped to the free region
+grown 25 µm (rings shrink 30 µm extra), and `straightenInside` bends whatever the clip left slanted
+(a run poking out at a corner) inwards; slanted bits, even 0.7 mm ones, are carried inwards by every
+ring. Earlier tries, all judged by the owner against the snapped board: a snapped twin grown to
+cover the free shape gave parallel stubs ("just parallel lines"); an outward-snapped twin poked out
+of the free shape, so its outer rings were cut to fragments; one inward bend per edge emptied a thin
+wedge along a long shallow edge; steps on every edge made curves a fine sawtooth ("not like PCB
+track aesthetic"). A thin curved band can't be both octagonal and inside its curve, so for the
+octagon look the owner should keep *Shape 0/45/90* on; free shapes are for edges that must follow
+the image (borders along a slanted outline, thin wedges).
+
+**Mixed snapped and free tones** (`darkerShapes`, `yieldToFree` in generate.js): a free tone is cut
+by the darker tones' *free* shapes, and snapped darker tones give way to it afterwards. Before,
+darker won everywhere, and a snapped black border's outward bend took a thin red wedge beside it
+whole (the owner's report, Dec 2026). On a side with both kinds every snapped tone gets
+`freeEdges`: it has its free neighbours' slanted edges, so its rings use `insideOctilinear` too.
+Sides with only one kind build exactly as before. Projects from before `snapTracks` open with it
+equal to `snap` (tracks followed the shape); before per-tone snapping, one `octilinear` setting
+covered all.
+
+**By colour** (`toneMode: 'color'`) is the other way to make tones: each tone has a colour
+(`c1`…`c10`) and takes the pixels nearest to it in CIELAB (`image/color.js`, `colorLabels`), so
+colours of equal brightness (gold and teal) stay apart. Pixels further than `colorTolerance` (ΔE)
+from every colour, or transparent, get no art. Each tone's pixels are traced as their own shape;
+darker tones win where shapes meet after smoothing. Shading inside a colour tone runs over the grey
+band of its own pixels (`low`/`threshold` set in `sideRegions`, 2nd–98th percentile), so
+`shadeOf`, isolines and the tone map work unchanged. *Auto colours* (like auto thresholds; picking
+or editing a colour turns it off) is k-means in CIELAB (`pickColors`), deterministic, reporting each
+cluster's commonest real colour; for opaque images one extra cluster is found and the one nearest
+the border colour is dropped as background. In a batch it uses all panels (`batch.colors`). *Pick*
+on a tone arms `startPicking`; the next click on the original samples 3 × 3 pixels of the raster
+the board is made from, which accounts for the image being scaled to fit and mirrored. Old projects
+open in brightness mode with the same boards.
 
 To add a texture: add it to `STYLES` in `params.js`, a case in `generate.js`, a colour in
 `TONE_COLORS` in `main.js`, a generator in `textures.js` if needed, and a case in
@@ -235,12 +322,23 @@ version produced shorts:
   keep `clearance` — the KiCad rule. The generator marks copper meant to touch (grid lines,
   maze branches) with a shared `net`; nets.js then splits it into the pieces that really
   connect. `npm run check` verifies that each net is one connected piece.
+- A brightness tone is its threshold shape minus the union of *all* darker shapes, not just
+  the previous one: each shape is smoothed and snapped on its own, so they don't always nest,
+  and with close thresholds (10 tones) a light tone overlapped a dark one and shorted copper.
 - One tone's copper can split into pieces (a neck pinched off by a part keep-out, by the
   other side's vias, or by a shrink). Pieces are different nets, so pours and grids go
   through `separatePieces` (`geom/clip.js`), which trims smaller pieces back to the
   clearance from bigger ones. Thermal vias under a QFN pad used to leave a pour diamond
   0.11 mm from the rest.
 - Pads inside one footprint may be closer than `clearance` (0.5 mm QFN), as on real boards.
+- **Free-angle shapes** (*Shape* switch off) shrink by `clearance / 2` **+ 5 µm**: every offset of a
+  slanted edge rounds to whole µm and rings take several, so a track came 0.247 mm from a pour at
+  0.25. Snapped tones keep the exact shrink (their boards don't change).
+- Round offsets that set a clearance need a fine arc: Clipper's default steps (about 8 per circle at
+  0.27 mm) let a chord cut 0.03 mm inside the arc at a sharp corner. `separatePieces` grows by
+  `gap + 0.005` with a 1 µm arc tolerance; it left free-angle pour pieces 0.23 mm apart before.
+- Cut tracks with `clipPolylines` (exact, any polygon), not `clipLines`: Clipper's open-path clipping
+  joins the pieces of a ring in the wrong order and drew slanted jumps across a tone.
 - Copper keeps `EDGE_CLEARANCE` (0.3 mm, `params.js`, also KiCad's `min_copper_edge_clearance`)
   from the outline, cut-outs included; `npm run check` verifies it on every board. Margins
   give it for free; the `alpha` outline (no margin) clips copper tones to the shape shrunk by
@@ -304,6 +402,21 @@ There are no UI tests. What has worked:
 - Project reproducibility: the board is generated from exactly the PNG a project stores
   (decoded the same way). Generating from a canvas while saving a PNG gave different boards.
 
+## Fab limits (JLCPCB, checked Dec 2026)
+
+From JLCPCB's capabilities page, 1–2 layer, 1 oz: tracks 0.10/0.10 mm minimum under mask, but
+**0.25/0.25 mm for traces the mask leaves bare, ENIG only** (risk of shorts with HASL): that is
+every gold art trace (`traces`, `maze`, `grid`). Via 0.15/0.25 mm minimum (0.3/0.6 mm, our default,
+is the cheap standard), via hole to track 0.2 mm, mask bridge 0.10 mm (blue/green/red…, 0.13 black/
+white), mask opening to neighbouring trace 0.09 mm, silk line 0.15 mm, text height 1.0 mm, copper to
+routed edge 0.2 mm (we keep 0.3), NPTH ≥ 0.5 mm (mouse bites 0.6), hatched grid 0.25 mm.
+Pours drop copper thinner than `MIN_COPPER` (0.10 mm, params.js) with a round opening (a free border pour
+left 0.05 mm hairlines up to 90 mm long along a panel edge; a mitred opening missed them on finely traced
+slanted edges). `fabWarnings` (params.js) warns on these; the default light-area width (`wMin`) and `gridWidth`
+are 0.25 so a new board passes. `clearance` is one value for the whole board, so with any exposed
+texture it must stay ≥ 0.25. At the Muqarnas panels' real size (~28 mm) that leaves one or two
+gold tracks across a 1 mm red band, and the dense 0.1 mm look can't be made in exposed gold.
+
 ## KiCad export
 
 `kicadFiles(board, name)` → `{ name.kicad_pcb, name.kicad_pro, name.kicad_dru }` (file
@@ -352,7 +465,11 @@ ones from `DEFAULTS`, so old projects keep opening as parameters are added.
       net class + DRC severities in `.kicad_pro`, fine-pitch rules in `.kicad_dru`)
 - [x] Follow-transparency outline, 3D model export (GLB), batch ZIP → 3D ZIP
 - [x] Sheets: per-panel counts, prints per sheet, true-shape nesting, frame + tabs, Gerber/KiCad per sheet
-- [ ] Mouse bites on tabs; an "uncut sheet" option (one rectangle, cut lines in silk) for JLCPCB's per-design fee
+- [x] Frame window around every piece, one mouse-bite tab per side (JLCPCB numbers), NPTH drill file
+- [x] Tones by colour: picked or auto colours per tone (CIELAB), pick from the image
+- [x] Per-tone angles: shape 0/45/90 or free, straight tracks in a free shape (PCB-style fit), free tones keep their pixels
+- [x] JLCPCB fab limits in the warnings, 0.25 mm default widths, pours without sub-0.10 mm copper
+- [ ] An "uncut sheet" option (one rectangle, cut lines in silk) for JLCPCB's per-design fee
 - [ ] Open a KiCad export in real KiCad 8/9 and run its DRC (`kicad-cli pcb drc`); KiCad
       isn't installed on the owner's Mac yet
 - [ ] Upload a real Gerber ZIP to JLCPCB/PCBWay and check their viewer; order a test board

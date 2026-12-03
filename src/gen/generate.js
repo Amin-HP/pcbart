@@ -5,8 +5,9 @@
 // Output is a renderer-independent board model in mm (see src/board/model.md).
 import { toGray, blur } from '../image/raster.js';
 import { traceContours } from '../image/contours.js';
-import { toClip, fromClip, union, difference, intersection, offset, area, pointInPolys, separatePieces } from '../geom/clip.js';
-import { snapPolygon, simplifyPolygon } from '../geom/octilinear.js';
+import { colorLabels } from '../image/color.js';
+import { toClip, fromClip, union, difference, intersection, offset, area, pointInPolys, separatePieces, clipPolylines } from '../geom/clip.js';
+import { snapPolygon, simplifyPolygon, fitInside } from '../geom/octilinear.js';
 import { bbox, polylineLength } from '../geom/polyline.js';
 import { contourRings, cutRings, anchorsNearRings } from './contourFill.js';
 import { placeComponents } from './components.js';
@@ -16,19 +17,21 @@ import { shadeOf, quantizeWidth, splitByWidth } from './shading.js';
 import { CopperIndex } from './copperIndex.js';
 import { assignNets } from '../board/nets.js';
 import { mulberry32 } from '../util/rng.js';
-import { EDGE_CLEARANCE } from '../params.js';
+import { EDGE_CLEARANCE, MIN_COPPER, RING_STYLES } from '../params.js';
 
 // Tones parts may sit in (their traces flow or branch around the parts).
 export const PART_STYLES = ['traces', 'traces-masked', 'maze'];
 
-// The tones in use, darkest first: [{ index, threshold, low, style }].
-// A pixel belongs to the first tone whose threshold it is darker than.
+// The tones in use, darkest first: [{ index, threshold, low, style, color }].
+// By brightness, a pixel belongs to the first tone whose threshold it is darker than. By
+// colour, it belongs to the tone of the nearest colour; `low` and `threshold` are then the
+// grey band of the tone's own pixels (set in sideRegions), which its shading spans.
 export function tonesOf(p) {
   const out = [];
   let low = 0;
   for (let i = 1; i <= p.tones; i++) {
     const threshold = Math.max(low, p[`t${i}`]);
-    out.push({ index: i, threshold, low, style: p[`style${i}`] });
+    out.push({ index: i, threshold, low, style: p[`style${i}`], color: p[`c${i}`] });
     low = threshold;
   }
   return out;
@@ -64,6 +67,7 @@ export function generate(sources, p, sideParams, placement = {}) {
       if (!side) continue;
       for (const tone of side.active) tone.region = intersection(tone.region, isCopperStyle(tone.style) ? copperArea : otherArea);
       side.active = side.active.filter((t) => t.region.length);
+      side.clippedTo = { copper: copperArea, other: otherArea };
     }
   }
 
@@ -206,7 +210,7 @@ export function generate(sources, p, sideParams, placement = {}) {
     copperLength: board.tracks.reduce((s, t) => s + polylineLength(t.pts, t.closed), 0),
   };
 
-  const sideInfo = (side) => side && { gray: side.gray, tones: side.tones, width: side.width, height: side.height, darkest: side.darkest };
+  const sideInfo = (side) => side && { gray: side.gray, labels: side.labels, tones: side.tones, width: side.width, height: side.height, darkest: side.darkest };
   return { board, sides: { top: sideInfo(top), bottom: sideInfo(bottom) }, ms: performance.now() - t0 };
 }
 
@@ -214,9 +218,10 @@ export function generate(sources, p, sideParams, placement = {}) {
 // placed so its centre lands there (how the bottom image lines up with the top).
 function sideRegions(src, q, centre) {
   const { imageData, width: W, height: H } = src;
+  const byColor = q.toneMode === 'color';
   let gray = toGray(imageData);
   if (q.blur > 0) gray = blur(gray, W, H, q.blur);
-  if (q.invert) gray = gray.map((v) => 1 - v);
+  if (q.invert && !byColor) gray = gray.map((v) => 1 - v);
 
   const mmPerPx = q.artWidth / W;
   const ox = centre ? centre[0] - (W * mmPerPx) / 2 : 0;
@@ -227,21 +232,36 @@ function sideRegions(src, q, centre) {
     return gray[py * W + px];
   };
 
-  // Each threshold gives a cumulative "darker than" shape; a tone is the band between
-  // its threshold and the previous one.
   const tones = tonesOf(q);
-  let previous = [];
-  for (const tone of tones) {
-    const loops = traceContours(gray, W, H, tone.threshold, false).map((loop) =>
-      loop.map(([x, y]) => [ox + x * mmPerPx, oy + y * mmPerPx]),
-    );
-    const cumulative = buildShape(loops, q);
-    tone.region = dropSlivers(previous.length ? difference(cumulative, previous) : cumulative, 0.5);
-    previous = cumulative;
+  const toMm = (loop) => loop.map(([x, y]) => [ox + x * mmPerPx, oy + y * mmPerPx]);
+  let labels = null;
+  if (byColor) {
+    // Each colour's pixels become a shape of their own; earlier (darker) tones win where
+    // shapes meet after smoothing, so tones never overlap.
+    labels = colorLabels(imageData, src.alpha, tones.map((t) => t.color), q.colorTolerance);
+    const darker = darkerShapes(tones, q);
+    tones.forEach((tone, k) => {
+      let field = Float32Array.from(labels, (l) => (l === k ? 0 : 1));
+      if (q.blur > 0) field = blur(field, W, H, q.blur);
+      const loops = traceContours(field, W, H, 0.5, false).map(toMm);
+      darker.add(tone, loops);
+      const own = gray.filter((_, i) => labels[i] === k);
+      tone.low = own.length ? percentile(own, 0.02) : 0;
+      tone.threshold = Math.min(1, Math.max(tone.low + 0.03, (own.length ? percentile(own, 0.98) : 1) + 0.01));
+    });
+  } else {
+    // Each threshold gives a cumulative "darker than" shape; a tone is the band between
+    // its threshold and all darker ones. Smoothing and snapping each shape on its own can
+    // leave a darker shape poking out of a lighter one, so subtracting just the previous
+    // shape let close thresholds (many tones) overlap a darker tone and short its copper.
+    const darker = darkerShapes(tones, q);
+    for (const tone of tones) darker.add(tone, traceContours(gray, W, H, tone.threshold, false).map(toMm));
   }
+  yieldToFree(tones, q);
   const active = tones.filter((t) => t.style !== 'none' && t.region.length);
   return {
     gray,
+    labels,
     tones,
     active,
     sample,
@@ -256,6 +276,41 @@ function sideRegions(src, q, centre) {
       return this.active.length ? union(this.active.flatMap((t) => t.region)) : [];
     },
   };
+}
+
+// Tone regions, darkest first: each tone's shape minus everything darker. A free-angle tone
+// is cut by the darker tones' free shapes, even where they are snapped: a snapped shape bends
+// outwards, and darker wins, so a snapped black border took a thin red wedge beside it whole.
+// The snapped tone gives way afterwards (yieldToFree). Free shapes of snapped tones are only
+// made when the side mixes both, so boards of one kind come out as before.
+function darkerShapes(tones, q) {
+  const mixed = tones.some((t) => snapOf(q, t)) && tones.some((t) => !snapOf(q, t));
+  let taken = [], loose = [];
+  const plus = (a, b) => (a.length ? union([...a, ...b]) : b);
+  return {
+    add(tone, loops) {
+      const snap = snapOf(q, tone);
+      const shape = buildShape(loops, q, snap);
+      const cut = snap || !mixed ? taken : loose;
+      tone.region = dropSlivers(cut.length ? difference(shape, cut) : shape, 0.5);
+      taken = plus(taken, shape);
+      if (mixed) loose = plus(loose, snap ? buildShape(loops, q, false) : shape);
+    },
+  };
+}
+
+// Snapped tones lose what lighter free tones took back from their bends (darkerShapes). Beside
+// a free tone, darker or lighter, a snapped tone has that tone's slanted edges, so on a side
+// with both kinds every snapped tone is marked `freeEdges` (tracks made as for straight tracks
+// in a free shape; its 0°/45°/90° edges stay as they are).
+function yieldToFree(tones, q) {
+  if (!tones.some((t) => snapOf(q, t)) || !tones.some((t) => !snapOf(q, t))) return;
+  tones.forEach((tone, k) => {
+    if (!snapOf(q, tone)) return;
+    tone.freeEdges = true;
+    const free = tones.slice(k + 1).filter((t) => !snapOf(q, t) && t.region.length).flatMap((t) => t.region);
+    if (tone.region.length && free.length) tone.region = dropSlivers(difference(tone.region, free), 0.5);
+  });
 }
 
 const centreOf = ([x0, y0, x1, y1]) => [(x0 + x1) / 2, (y0 + y1) / 2];
@@ -375,12 +430,24 @@ function textureSide(sideData, q, { side, holes = [], keepouts = [], anchors = [
   let ringCount = 0;
   for (const tone of sideData.active) {
     const region = holes.length ? difference(tone.region, holes) : tone.region;
-    const shrunk = offset(region, -q.clearance / 2, 'miter', 4);
+    // Free-angle shapes lose a few µm of the gap to rounding (every offset of a slanted edge
+    // rounds to whole µm, and rings take several): a track came 0.247 mm from a pour at 0.25.
+    // (A snapped tone beside a free one has its slanted edges.)
+    const shrunk = offset(region, -q.clearance / 2 - (snapOf(q, tone) && !tone.freeEdges ? 0 : 0.005), 'miter', 4);
     let copper = allKeepouts.length ? difference(shrunk, allKeepouts) : shrunk;
-    const shade = shadeOf(sideData, tone);
     // Traces and mazes: rings/cells are spaced for the widest trace, then each trace is
     // thinned where the image is lighter.
     const [wMin, wMax] = toneWidths(q, tone.index, q.traceWidth);
+    // Where tracks are ringed: for straight tracks in a free-angle shape, an octilinear fit
+    // inside the region (fitInside, runs leave it by at most a ring pitch), else the region. The
+    // snapped region may poke 25 µm out of the free one (insideOctilinear) and shrinks 25 µm
+    // more, so its rings stay inside the free copper; the cut below is a safeguard.
+    const straight = straightTracks(q, tone)
+      ? insideOctilinear(region, sideData.clippedTo?.[isCopperStyle(tone.style) ? 'copper' : 'other'], wMax + q.clearance)
+      : null;
+    const ringShrunk = straight ? offset(straight, -q.clearance / 2 - 0.03, 'miter', 4) : shrunk;
+    let ringCopper = straight ? (allKeepouts.length ? difference(ringShrunk, allKeepouts) : ringShrunk) : copper;
+    const shade = shadeOf(sideData, tone);
     const tq = { ...q, traceWidth: wMax };
     // Tracks get their shading as `widthAt`, applied after repair (applyShading).
     const shading = wMin < wMax ? { widthAt: (x, y) => quantizeWidth(shade(x, y), wMin, wMax) } : {};
@@ -392,24 +459,35 @@ function textureSide(sideData, q, { side, holes = [], keepouts = [], anchors = [
         // when a ring passes over them; the rest are cut out, so rings flow around them.
         let near = [];
         if (anchors.length) {
-          const open = keepouts.length ? difference(shrunk, keepouts) : shrunk;
+          const open = keepouts.length ? difference(ringShrunk, keepouts) : ringShrunk;
           near = anchorsNearRings(contourRings(open, tq), anchors, q.viaDiameter / 2);
           const far = anchors.filter((a) => !near.includes(a));
           const out = [...keepouts, ...viaDiscs(far, q.clearance)];
           copper = out.length ? difference(shrunk, out) : shrunk;
+          ringCopper = straight ? (out.length ? difference(ringShrunk, out) : ringShrunk) : copper;
         }
-        const viaArea = fromClip(offset(copper, -q.viaDiameter / 2, 'miter', 4));
-        const art = cutRings(contourRings(copper, tq), tq, rng, (x, y) => pointInPolys(x, y, viaArea) && viaOk(x, y), near);
+        const viaArea = fromClip(offset(straight ? intersection(copper, ringCopper) : copper, -q.viaDiameter / 2, 'miter', 4));
+        const art = cutRings(contourRings(ringCopper, tq), tq, rng, (x, y) => pointInPolys(x, y, viaArea) && viaOk(x, y), near);
         ringCount += art.ringCount;
-        for (const t of art.tracks) tracks.push({ ...t, layer: cu, exposed, ...shading });
+        // Straight tracks stop where the free shape ends (a trace's edge stays inside it).
+        const cutTracks = straight ? cutToShape(art.tracks, offset(copper, -wMax / 2, 'miter', 4), wMax) : art.tracks;
+        for (const t of cutTracks) tracks.push({ ...t, layer: cu, exposed, ...shading });
         for (const v of art.vias) vias.push({ ...v, art: true, exposed, side });
         break;
       }
       case 'pour':
-      case 'pour-masked':
+      case 'pour-masked': {
+        // Copper narrower than a fab can etch goes (an opening, clipped to the area so it only
+        // removes): a free-angle border pour left 0.05 mm hairlines up to 90 mm long along a
+        // panel edge, which flake off or etch away on a real board. Round, because mitred joins
+        // on a finely traced slanted edge kept a hairline alive as a chain of points; corners
+        // round by 0.05 mm, which a pour can spare.
+        const h = MIN_COPPER / 2;
+        copper = intersection(copper, offset(offset(copper, -h, 'round', 2, 0.005), h, 'round', 2, 0.005));
         copper = separatePieces(copper, q.clearance);
         if (copper.length) zones.push({ layer: cu, polys: fromClip(copper), exposed: tone.style === 'pour' });
         break;
+      }
       case 'grid': {
         // Grid lines cross each other, so they share a net (one piece of copper).
         const net = `ART_GRID_${side}${tone.index}`;
@@ -454,11 +532,13 @@ function textureSide(sideData, q, { side, holes = [], keepouts = [], anchors = [
         }
         break;
       }
-      case 'silk-contour':
-        for (const r of silkContours(offset(region, -q.silkWidth / 2, 'miter', 4), q)) {
-          silk.push({ kind: 'line', layer: silkLayer, width: q.silkWidth, ...r });
-        }
+      case 'silk-contour': {
+        const inner = offset(region, -q.silkWidth / 2, 'miter', 4);
+        let lines = silkContours(straight ? offset(straight, -q.silkWidth / 2, 'miter', 4) : inner, q);
+        if (straight) lines = cutToShape(lines, offset(inner, -q.silkWidth / 2, 'miter', 4), q.silkWidth);
+        for (const r of lines) silk.push({ kind: 'line', layer: silkLayer, width: q.silkWidth, ...r });
         break;
+      }
       case 'silk-dots':
         for (const d of halftoneDots(region, q, shade)) silk.push({ kind: 'dot', layer: silkLayer, ...d });
         break;
@@ -481,7 +561,86 @@ function disc(x, y, r) {
   return Array.from({ length: 16 }, (_, i) => [x + R * Math.cos((i * Math.PI) / 8), y + R * Math.sin((i * Math.PI) / 8)]);
 }
 
-export function buildShape(loops, p) {
+// Whether a tone's shape is snapped to 0°/45°/90° (each tone has its own setting).
+const snapOf = (q, tone) => q[`snap${tone.index}`] !== false;
+
+// Whether a tone keeps 0°/45°/90° tracks inside a free-angle shape (its own setting too). Only
+// textures made of rings have tracks that would follow the shape's angles.
+// A snapped tone beside a free one (`freeEdges`, yieldToFree) has that tone's slanted edges, so
+// its tracks are made the same way.
+const straightTracks = (q, tone) =>
+  RING_STYLES.includes(tone.style) && (snapOf(q, tone) ? !!tone.freeEdges : q[`snapTracks${tone.index}`] !== false);
+
+// The region (Clipper paths) with every edge at 0°/45°/90°, lying inside it: a PCB-style fit
+// of long runs and 45° turns (fitInside). Edges on the board outline (`clippedTo`, the area
+// the tone was clipped to) stay as they are, as on a snapped shape: the region is merged with
+// everything outside that area before fitting and clipped back after. Snapping them too turned
+// a long slanted outline into a fine staircase, or one deep bend that emptied a thin border band.
+function insideOctilinear(region, clippedTo, maxDev) {
+  let shape = region;
+  if (clippedTo?.length) {
+    const xs = fromClip(clippedTo).flat(), pad = 10;
+    const [x0, y0, x1, y1] = [Math.min(...xs.map((q) => q[0])) - pad, Math.min(...xs.map((q) => q[1])) - pad, Math.max(...xs.map((q) => q[0])) + pad, Math.max(...xs.map((q) => q[1])) + pad];
+    // Grown 10 µm so it overlaps the region's edges on the outline instead of just touching them.
+    const outside = offset(difference(toClip([[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]]), clippedTo), 0.01, 'miter', 4);
+    shape = union([...region, ...outside]);
+  }
+  const polys = fromClip(shape);
+  const out = [];
+  for (const poly of polys) {
+    // Which side of this loop the region is on (outer boundaries and holes run opposite ways):
+    // test a point just left of its longest edge.
+    let best = 0, mid = null, nx = 0, ny = 0;
+    poly.forEach((p, i) => {
+      const q = poly[(i + 1) % poly.length], len = Math.hypot(q[0] - p[0], q[1] - p[1]);
+      if (len > best) [best, mid, nx, ny] = [len, [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2], (q[1] - p[1]) / len, -(q[0] - p[0]) / len];
+    });
+    if (!mid) continue;
+    const e = Math.min(0.001, best / 4);
+    const s = fitInside(poly, pointInPolys(mid[0] - nx * e, mid[1] - ny * e, polys), maxDev);
+    if (s) out.push(s);
+  }
+  // Where a run crosses a narrow part or pokes out at a corner, the intersection keeps the
+  // result inside, give or take 25 µm (rings shrink that much more, textureSide): an exact cut
+  // left slivers of slanted edge that the rings carried inwards. What it still cuts is bent
+  // straight again.
+  if (!out.length) return [];
+  return straightenInside(intersection(union(toClip(out), 'nonzero'), offset(region, 0.025, 'round', 2, 0.002)));
+}
+
+// Clipper paths with every edge that isn't exactly 0°/45°/90° in whole µm replaced by a
+// straight and a 45° run bent into the area (Clipper's loops have their area on the left).
+// The cut above leaves short slanted pieces where a fitted run poked out at a corner, and the
+// rings carried them inwards.
+function straightenInside(paths) {
+  const out = paths.map((path) => {
+    const res = [];
+    path.forEach((A, i) => {
+      const B = path[(i + 1) % path.length];
+      res.push(A);
+      const dx = B.X - A.X, dy = B.Y - A.Y, ax = Math.abs(dx), ay = Math.abs(dy);
+      if (!dx || !dy || ax === ay) return;
+      const diag = Math.min(ax, ay), straight = Math.max(ax, ay) - diag, sx = Math.sign(dx), sy = Math.sign(dy);
+      const S = ax > ay ? { X: A.X + sx * straight, Y: A.Y } : { X: A.X, Y: A.Y + sy * straight };
+      const D = { X: A.X + sx * diag, Y: A.Y + sy * diag };
+      // Left of A→B (the area's side) has a positive cross product.
+      res.push(dx * (S.Y - A.Y) - dy * (S.X - A.X) > 0 ? S : D);
+    });
+    return res;
+  });
+  return union(out, 'nonzero');
+}
+
+// Lines ({ pts, closed }) cut to the parts inside `area` (Clipper paths); pieces shorter than
+// `min` go. Tracks keep their other fields.
+function cutToShape(lines, area, min) {
+  const polys = fromClip(area);
+  return lines.flatMap((t) => clipPolylines([t.closed ? [...t.pts, t.pts[0]] : t.pts], polys)
+    .filter((pts) => pts.length > 1 && polylineLength(pts) >= min)
+    .map((pts) => ({ ...t, pts, closed: false })));
+}
+
+export function buildShape(loops, p, snap = true) {
   if (!loops.length) return [];
   let paths = union(toClip(loops), 'evenodd');
   if (p.smooth > 0) {
@@ -491,7 +650,7 @@ export function buildShape(loops, p) {
   }
   paths = paths.filter((path) => Math.abs(area(path)) >= p.minArea);
 
-  const simplify = p.octilinear ? snapPolygon : simplifyPolygon;
+  const simplify = snap ? snapPolygon : simplifyPolygon;
   const out = [];
   for (const poly of fromClip(paths)) {
     const s = simplify(poly, p.simplify);

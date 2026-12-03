@@ -125,6 +125,30 @@ export function kicadPcb(board) {
     out.push(...lines.map((l) => `\t${l}`));
   }
 
+  // Mouse bites (sheets): KiCad has unplated holes only in footprints, so each tab's row of
+  // holes is one footprint of np_thru_hole pads, kept out of the BOM and placement files.
+  const bites = new Map();
+  for (const h of board.holes ?? []) {
+    if (!bites.has(h.group)) bites.set(h.group, []);
+    bites.get(h.group).push(h);
+  }
+  for (const [group, holes] of bites) {
+    const [cx, cy] = [holes.reduce((s, h) => s + h.x, 0) / holes.length, holes.reduce((s, h) => s + h.y, 0) / holes.length];
+    const local = ([x, y]) => `${num(x - cx)} ${num(y - cy)}`;
+    const lines = [
+      '(footprint "PCB_Art:MouseBite"',
+      '\t(layer "F.Cu")',
+      `\t${id()}`,
+      `\t(at ${xy([cx, cy])})`,
+      `\t(property "Reference" ${str(group)} (at 0 -1.5) (layer "F.Fab") (hide yes) ${id()} (effects (font (size 0.8 0.8) (thickness 0.12))))`,
+      `\t(property "Value" "MouseBite" (at 0 1.5) (layer "F.Fab") (hide yes) ${id()} (effects (font (size 0.8 0.8) (thickness 0.12))))`,
+      '\t(attr exclude_from_pos_files exclude_from_bom)',
+      ...holes.map((h) => `\t(pad "" np_thru_hole circle (at ${local([h.x, h.y])}) (size ${num(h.drill)} ${num(h.drill)}) (drill ${num(h.drill)}) (layers "*.Cu" "*.Mask") ${id()})`),
+      ')',
+    ];
+    out.push(...lines.map((l) => `\t${l}`));
+  }
+
   // Board outline.
   for (const poly of board.outline) {
     for (let i = 0; i < poly.length; i++) {

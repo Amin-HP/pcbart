@@ -111,6 +111,16 @@ export function buildControls(rootFor, schema, state, onChange) {
     }
     if (p.type === 'partlist') return partList(p);
     if (p.type === 'note') return el('p', { class: 'note' }, p.text);
+    if (p.type === 'color') {
+      // A colour, plus a button that asks onChange to pick one from the image
+      // (onChange gets { ...p, pick: true }).
+      const input = el('input', { type: 'color' });
+      syncers[p.key] = () => (input.value = state[p.key]);
+      syncers[p.key]();
+      input.addEventListener('input', () => commit(p, input.value));
+      const pick = el('button', { type: 'button', class: 'btn small', title: 'Click, then click the original image', onclick: () => onChange({ ...p, pick: true }) }, 'Pick');
+      return el('div', { class: 'row select color' }, el('span', {}, p.label), el('span', { class: 'color-input' }, input, pick));
+    }
     if (p.type === 'button') {
       return el('button', { type: 'button', class: 'btn small', onclick: () => onChange(p) }, p.label);
     }

@@ -230,6 +230,25 @@ body {
 .mirror {
   transform: scaleX(-1);
 }
+#original.picking {
+  cursor: crosshair;
+}
+.color-input {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.color-input input[type='color'] {
+  width: 40px;
+  height: 24px;
+  padding: 0 2px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.legend-item i.picked {
+  border-radius: 50%;
+}
 .legend-item {
   display: flex;
   align-items: center;
@@ -738,19 +757,26 @@ input[type='number'] {
   gap: 4px;
   padding: 8px;
   min-width: 0;
-  text-align: left;
-  font: inherit;
-  color: var(--text);
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 8px;
+}
+.sheet-card img {
   cursor: zoom-in;
+}
+.sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 .sheet-card:hover {
   border-color: var(--line-strong);
 }
 .sheet-card.wide {
   grid-column: 1 / -1;
+}
+.sheet-card.wide img {
   cursor: zoom-out;
 }
 .sheet-card img {

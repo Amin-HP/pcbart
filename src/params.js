@@ -4,6 +4,12 @@ import { FOOTPRINTS } from './board/footprints.js';
 // Closest copper may come to the board edge (mm). Fabs mill the outline with some
 // tolerance; KiCad's DRC checks the same value (kicad.js).
 export const EDGE_CLEARANCE = 0.3;
+// The thinnest copper a fab etches reliably (JLCPCB: 0.10 mm tracks). Pours drop anything thinner.
+export const MIN_COPPER = 0.1;
+
+// Most tones an image can be split into (darkest first: tone 1 … tone MAX_TONES).
+export const MAX_TONES = 10;
+const TONE_INDEXES = Array.from({ length: MAX_TONES }, (_, i) => i + 1);
 
 // Footprints for the part list, grouped as the menu shows them.
 const PART_GROUPS = [
@@ -67,20 +73,32 @@ export const STYLE_COLORS = {
 // Textures drawn with lines whose width follows the shading (light → dark widths).
 export const WIDTH_STYLES = ['traces', 'traces-masked', 'maze', 'silk-hatch'];
 
-// Whether any tone in use has one of `styles`.
-const uses = (s, styles) => [1, 2, 3, 4].some((i) => i <= s.tones && styles.includes(s[`style${i}`]));
+// Textures made of rings that follow the tone's shape: only their tracks can keep 0°/45°/90°
+// inside a free-angle shape (the other line textures are straight or on a grid anyway).
+export const RING_STYLES = ['traces', 'traces-masked', 'silk-contour'];
 
-// One card per tone, darkest first: its texture, where it starts, and (for line textures)
-// the line width in the lightest and darkest parts of the tone.
-const toneCards = [1, 2, 3, 4].map((i) => ({
+// Whether any tone in use has one of `styles`.
+const uses = (s, styles) => TONE_INDEXES.some((i) => i <= s.tones && styles.includes(s[`style${i}`]));
+
+const byColor = (s) => s.toneMode === 'color';
+
+// One card per tone, darkest first: its texture, where it starts (a brightness, or a colour in
+// colour mode), and (for line textures) the line width in the lightest and darkest parts of
+// the tone.
+const toneCards = TONE_INDEXES.map((i) => ({
   type: 'card',
   key: `tone${i}`,
   title: `Tone ${i}`,
   swatch: (s) => STYLE_COLORS[s[`style${i}`]],
   visibleIf: (s) => s.tones >= i,
   params: [
+    { key: `c${i}`, label: 'Colour', type: 'color', visibleIf: byColor },
     { key: `style${i}`, label: 'Texture', type: 'select', groups: STYLE_GROUPS },
-    { key: `t${i}`, label: 'Darker than', type: 'range', min: 0.02, max: 0.98, step: 0.01 },
+    // Off: the tone's shape keeps the image's own angles (a border along a slanted edge).
+    { key: `snap${i}`, label: 'Shape: 0° / 45° / 90° only', type: 'checkbox' },
+    // A free shape can still hold straight tracks: they stop at its slanted edges.
+    { key: `snapTracks${i}`, label: 'Tracks: 0° / 45° / 90° only', type: 'checkbox', visibleIf: (s) => !s[`snap${i}`] && RING_STYLES.includes(s[`style${i}`]) },
+    { key: `t${i}`, label: 'Darker than', type: 'range', min: 0.02, max: 0.98, step: 0.01, visibleIf: (s) => !byColor(s) },
     { key: `wMin${i}`, label: 'Width · light areas', type: 'range', min: 0.1, max: 1.5, step: 0.05, unit: 'mm', visibleIf: (s) => WIDTH_STYLES.includes(s[`style${i}`]) },
     { key: `wMax${i}`, label: 'Width · dark areas', type: 'range', min: 0.1, max: 1.5, step: 0.05, unit: 'mm', visibleIf: (s) => WIDTH_STYLES.includes(s[`style${i}`]) },
   ],
@@ -95,7 +113,7 @@ export const SCHEMA = [
     params: [
       { key: 'workRes', label: 'Resolution', type: 'range', min: 128, max: 1024, step: 32, unit: 'px', reload: true },
       { key: 'blur', label: 'Blur', type: 'range', min: 0, max: 8, step: 1, unit: 'px' },
-      { key: 'invert', label: 'Swap dark and light', type: 'checkbox' },
+      { key: 'invert', label: 'Swap dark and light', type: 'checkbox', visibleIf: (s) => !byColor(s) },
       { key: 'mirror', label: 'Mirror image', type: 'checkbox', reload: true },
     ],
   },
@@ -103,8 +121,13 @@ export const SCHEMA = [
     title: 'Tone layers',
     step: 'image',
     params: [
-      { key: 'tones', label: 'Tones', type: 'range', min: 1, max: 4, step: 1 },
-      { key: 'autoThresholds', label: 'Auto thresholds', type: 'checkbox' },
+      { key: 'toneMode', label: 'Tones by', type: 'select', options: [['gray', 'Brightness'], ['color', 'Colour']] },
+      { key: 'tones', label: 'Tones', type: 'range', min: 1, max: MAX_TONES, step: 1 },
+      { key: 'autoThresholds', label: 'Auto thresholds', type: 'checkbox', visibleIf: (s) => !byColor(s) },
+      { key: 'autoColors', label: 'Auto colours', type: 'checkbox', visibleIf: byColor },
+      // CIELAB ΔE: about 2 is just noticeable, 50 is a different colour.
+      { key: 'colorTolerance', label: 'Colour match', type: 'range', min: 5, max: 100, step: 1, visibleIf: byColor },
+      { type: 'note', text: 'Each tone takes the pixels nearest its colour; pick one with Pick, then click the original. Pixels further than Colour match from every tone get no art.', visibleIf: byColor },
       ...toneCards,
     ],
   },
@@ -135,7 +158,6 @@ export const SCHEMA = [
       { key: 'smooth', label: 'Smoothing', type: 'range', min: 0, max: 3, step: 0.05, unit: 'mm' },
       { key: 'minArea', label: 'Drop islands under', type: 'range', min: 0, max: 50, step: 0.5, unit: 'mm²' },
       { key: 'simplify', label: 'Simplify', type: 'range', min: 0.05, max: 4, step: 0.05, unit: 'mm' },
-      { key: 'octilinear', label: '0° / 45° / 90° only', type: 'checkbox' },
     ],
   },
   {
@@ -214,6 +236,28 @@ export const SCHEMA = [
   },
 ];
 
+// Per-tone defaults. Tones 1–4 keep the values they had when 4 was the most, so projects
+// saved then open with the same boards; tones 5–10 get lighter thresholds and greys and a
+// spread of textures. Thresholds only need to rise (tonesOf clamps them anyway).
+function toneDefaults() {
+  const first = { t: [0.35, 0.65, 0.8, 0.92], c: ['#1e1e1e', '#5a5a5a', '#9a9a9a', '#d0d0d0'], style: ['traces', 'traces-masked', 'silk-hatch', 'silk-dots'] };
+  const more = ['silk-stipple', 'maze', 'via-field', 'silk-crosshatch', 'grid', 'silk-iso'];
+  const out = {};
+  for (const i of TONE_INDEXES) {
+    const k = i - 1;
+    const grey = Math.min(255, 0xd0 + (i - 4) * 7).toString(16);
+    out[`c${i}`] = first.c[k] ?? `#${grey}${grey}${grey}`;
+    out[`t${i}`] = first.t[k] ?? Math.min(98, 92 + (i - 4)) / 100;
+    out[`style${i}`] = first.style[k] ?? more[(k - 4) % more.length];
+    out[`snap${i}`] = true;
+    out[`snapTracks${i}`] = true;
+    // 0.25 mm in light areas: JLCPCB's minimum for traces the mask leaves bare (fabWarnings).
+    out[`wMin${i}`] = 0.25;
+    out[`wMax${i}`] = 0.45;
+  }
+  return out;
+}
+
 export const DEFAULTS = {
   layers: 1,
   workRes: 512,
@@ -221,30 +265,18 @@ export const DEFAULTS = {
   invert: false,
   mirror: false,
   tones: 2,
+  toneMode: 'gray',
   autoThresholds: true,
-  t1: 0.35,
-  style1: 'traces',
-  t2: 0.65,
-  style2: 'traces-masked',
-  t3: 0.8,
-  style3: 'silk-hatch',
-  t4: 0.92,
-  style4: 'silk-dots',
-  wMin1: 0.15,
-  wMax1: 0.45,
-  wMin2: 0.15,
-  wMax2: 0.45,
-  wMin3: 0.15,
-  wMax3: 0.45,
-  wMin4: 0.15,
-  wMax4: 0.45,
+  autoColors: true,
+  colorTolerance: 40,
+  ...toneDefaults(),
   isoLevels: 8,
   silkWidth: 0.15,
   silkPitch: 0.6,
   hatchAngle: 45,
   dotPitch: 0.8,
   gridPitch: 1,
-  gridWidth: 0.2,
+  gridWidth: 0.25,
   mazeStraight: 0.6,
   mazeBreaks: 0.12,
   viaSpacing: 1.2,
@@ -252,7 +284,6 @@ export const DEFAULTS = {
   smooth: 0.4,
   minArea: 2,
   simplify: 0.6,
-  octilinear: true,
   traceWidth: 0.3,
   clearance: 0.25,
   maxRings: 0,
@@ -288,13 +319,20 @@ export const DEFAULTS = {
   seed: 1,
 };
 
-// Typical low-cost fab limits (JLCPCB/PCBWay standard process). `sides` are the
-// per-side settings in use.
+// Typical low-cost fab limits: JLCPCB's standard 1–2 layer, 1 oz process (capabilities page,
+// checked Dec 2026). Traces left bare by the mask (gold art) need 0.25 mm width and spacing and
+// ENIG ("high risk of short circuit with HASL"); covered ones go down to 0.10 mm, warned below
+// 0.127 for margin. `sides` are the per-side settings in use.
 export function fabWarnings(p, sides = []) {
   const w = [];
-  const widthsOf = (styles) => sides.flatMap((q) => [1, 2, 3, 4].filter((i) => i <= q.tones && styles.includes(q[`style${i}`])).map((i) => Math.min(q[`wMin${i}`], q[`wMax${i}`])));
-  if (p.traceWidth < 0.127 || widthsOf(['traces', 'traces-masked', 'maze']).some((v) => v < 0.127)) w.push('trace width below 0.127 mm');
+  const used = (q, styles) => TONE_INDEXES.filter((i) => i <= q.tones && styles.includes(q[`style${i}`]));
+  const widthsOf = (styles) => sides.flatMap((q) => used(q, styles).map((i) => Math.min(q[`wMin${i}`], q[`wMax${i}`])));
+  const exposed = sides.some((q) => used(q, ['traces', 'maze', 'grid']).length);
+  if (p.traceWidth < 0.127 || widthsOf(['traces-masked']).some((v) => v < 0.127)) w.push('trace width below 0.127 mm');
+  if (widthsOf(['traces', 'maze']).some((v) => v < 0.25) || (sides.some((q) => used(q, ['grid']).length) && p.gridWidth < 0.25)) w.push('exposed (unmasked) traces below 0.25 mm');
   if (p.clearance < 0.127) w.push('clearance below 0.127 mm');
+  else if (exposed && p.clearance < 0.25) w.push('clearance below 0.25 mm with exposed traces');
+  if (exposed && p.finish !== 'enig') w.push('exposed traces need ENIG');
   if (p.viaDrill < 0.3) w.push('via drill below 0.3 mm');
   if ((p.viaDiameter - p.viaDrill) / 2 < 0.125) w.push('via annular ring below 0.125 mm');
   if (sides.some((q) => q.silkWidth < 0.15) || widthsOf(['silk-hatch']).some((v) => v < 0.15)) w.push('silkscreen line below 0.15 mm');

@@ -131,11 +131,12 @@ export function renderSVG(fullBoard, opts) {
       }
     }
     if (show('silk')) pcb += silk(board.silk, silkC);
-    if (show('drill') && board.vias.length) {
+    const holes = [...board.vias, ...(board.holes ?? [])]; // plated and unplated (mouse bites)
+    if (show('drill') && holes.length) {
       // Real holes: cut through everything drawn so far.
       defs.push(
         `<mask id="pcb-holes" ${region}><rect x="-1" y="-1" width="${f(W + 2)}" height="${f(H + 2)}" fill="#fff"/>` +
-          circles(board.vias, (v) => v.drill / 2, '#000') +
+          circles(holes, (v) => v.drill / 2, '#000') +
           `</mask>`,
       );
       body += `<g mask="url(#pcb-holes)">${pcb}</g>`;
@@ -156,7 +157,7 @@ export function renderSVG(fullBoard, opts) {
         `${circles(open('circle'), (c) => c.diameter / 2, cad.mask)}${rects(open('rect'), cad.mask)}</g>`;
     }
     if (show('silk')) body += silk(board.silk, cad.silk);
-    if (show('drill')) body += circles(board.vias, (v) => v.drill / 2, CAD.drill);
+    if (show('drill')) body += circles([...board.vias, ...(board.holes ?? [])], (v) => v.drill / 2, CAD.drill);
     body += parts(board, show('parts') ? fabOutline : null, interactive);
   }
 

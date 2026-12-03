@@ -16,8 +16,10 @@ import { kicadFiles } from '../src/export/kicad.js';
 import { zip } from '../src/export/zip.js';
 import { unzip } from '../src/export/unzip.js';
 import { readBatch, outputFiles, parseCsv } from '../src/batch.js';
-import { planSheets, buildSheet } from '../src/gen/sheet.js';
+import { planSheets, buildSheet, placedOutline } from '../src/gen/sheet.js';
+import { mirrorBoard } from '../src/gen/mirror.js';
 import { islands } from '../src/geom/clip.js';
+import { colorSamples, pickColors, colorLabels, hexToRgb, rgbToLab } from '../src/image/color.js';
 
 // ---- synthetic images ------------------------------------------------------
 
@@ -69,6 +71,15 @@ const IMAGES = {
 };
 
 IMAGES.logo = IMAGES.cat;
+// Colours of about the same brightness, which only colour mode can tell apart: a navy cat,
+// a gold halo and teal ears and tail on white (RGB 0…255 instead of grey 0…1).
+const PALETTE = { navy: [27, 38, 89], gold: [200, 150, 60], teal: [60, 150, 140] };
+IMAGES.palette = (x, y) => {
+  if (triangle(x, y, [98, 118], [94, 62], [128, 100]) || triangle(x, y, [140, 96], [170, 60], [172, 122]) || capsule(x, y, 380, 190, 440, 150, 10) || capsule(x, y, 440, 150, 425, 60, 10)) return PALETTE.teal;
+  if (cat(x, y)) return PALETTE.navy;
+  if (Math.hypot(x - 256, y - 170) < 150) return PALETTE.gold;
+  return [250, 250, 250];
+};
 const CARD = [60, 40, 452, 344]; // the logo's opaque card, in pixel edges
 const OPACITY = {
   logo: (x, y) =>
@@ -90,9 +101,10 @@ function source(level, opaque) {
         a = n / 16;
         alpha[y * W + x] = Math.round(a * 255);
       }
-      const v = Math.round((a * level(x + 0.5, y + 0.5) + (1 - a)) * 255);
+      const lv = level(x + 0.5, y + 0.5);
+      const rgb = Array.isArray(lv) ? lv.map((c) => c / 255) : [lv, lv, lv];
       const i = (y * W + x) * 4;
-      data[i] = data[i + 1] = data[i + 2] = v;
+      for (let c = 0; c < 3; c++) data[i + c] = Math.round((a * rgb[c] + (1 - a)) * 255);
       data[i + 3] = 255;
     }
   }
@@ -124,7 +136,21 @@ const CASES = [
   { image: 'ramp', params: { tones: 3, t1: 0.35, t2: 0.62, t3: 0.9, style1: 'maze', style2: 'silk-crosshatch', style3: 'silk-stipple', wMin1: 0.2, wMax1: 0.5 } },
   { image: 'ramp', params: { tones: 3, t1: 0.35, t2: 0.62, t3: 0.9, style1: 'traces-masked', style2: 'silk-iso', style3: 'silk-dots' } },
   { image: 'logo', params: { outline: 'alpha' } },
+  // All ten tones: every texture family at once, thresholds evenly up the ramp.
+  { image: 'ramp', params: { tones: 10, ...Object.fromEntries(['traces', 'silk-hatch', 'traces-masked', 'via-density', 'maze', 'silk-dots', 'grid', 'silk-stipple', 'pour-masked', 'silk-iso'].flatMap((style, k) => [[`style${k + 1}`, style], [`t${k + 1}`, Math.round(9 * (k + 1)) / 100]])) } },
+  { image: 'palette', params: { toneMode: 'color', tones: 3, c1: '#1b2659', c2: '#3c968c', c3: '#c8963c', style1: 'traces', style2: 'maze', style3: 'pour-masked' } },
+  { image: 'palette', params: { toneMode: 'color', tones: 2, c1: '#1b2659', c2: '#c8963c', colorTolerance: 25, style1: 'traces-masked', style2: 'grid' } },
+  // A tone at the image's own angles (snap off) beside snapped ones: a border along the PNG's edge.
+  { image: 'logo', params: { outline: 'alpha', tones: 2, t1: 0.3, t2: 0.97, style1: 'pour', snap1: false, style2: 'traces' } },
+  // Free-angle shapes holding 0°/45°/90° tracks (snapTracks on by default), cut at the shape.
+  { image: 'tones', params: { ...threeTones('traces', 'traces-masked', 'silk-contour'), snap1: false, snap2: false, snap3: false }, straight: true },
+  { image: 'palette', params: { toneMode: 'color', tones: 3, c1: '#1b2659', c2: '#3c968c', c3: '#c8963c', style1: 'traces-masked', style2: 'pour', style3: 'traces', snap1: false, snap2: false, snap3: false }, straight: true },
+  { image: 'tones', params: { ...threeTones('traces', 'maze', 'pour'), snap1: false, snap2: false, snap3: false, snapTracks1: false }, straight: false },
   { image: 'logo', params: { outline: 'alpha', inset: 1.5, tones: 2, t1: 0.3, t2: 0.97, style1: 'traces', style2: 'pour-masked' } },
+  { image: 'logo', params: { outline: 'alpha', tones: 2, t1: 0.3, t2: 0.97, style1: 'traces', style2: 'traces-masked', snap1: false, snap2: false }, straight: true },
+  // Snapped tones beside a free one give way to it and keep straight tracks along its edges.
+  { image: 'tones', params: { ...threeTones('traces-masked', 'traces', 'traces'), snap2: false }, straight: true },
+  { image: 'palette', params: { toneMode: 'color', tones: 3, c1: '#1b2659', c2: '#3c968c', c3: '#c8963c', style1: 'traces', style2: 'traces-masked', style3: 'traces', snap3: false }, straight: true },
   { image: 'cat', params: { layers: 2 }, bottom: { image: 'badge', params: twoTones('traces', 'traces-masked') } },
   { image: 'tones', params: { layers: 2, outline: 'contour', ...threeTones('traces', 'maze', 'via-rings') }, bottom: { image: 'badge', params: twoTones('via-field', 'traces') } },
   { image: 'cat', params: { layers: 2, outline: 'contour-bottom' }, bottom: { image: 'badge', params: twoTones('maze', 'pour') } },
@@ -220,6 +246,16 @@ function checkClearance(board, clearance, side) {
     if (A.net === B.net) return;
     if (gap < clearance - eps) violations.push(`${side} ${A.kind}/${B.kind} gap ${gap.toFixed(3)} at ${A.a.map((v) => v.toFixed(2))}`);
   });
+  // Unplated holes (mouse bites): no copper within the clearance of their edge.
+  for (const h of board.holes ?? []) {
+    for (const it of items) {
+      const d = pointSeg([h.x, h.y], it.a, it.b) - h.drill / 2 - it.r;
+      if (d < clearance - eps) violations.push(`${side} hole/${it.kind} gap ${d.toFixed(3)} at ${h.x.toFixed(2)},${h.y.toFixed(2)}`);
+    }
+    for (const pd of pads) {
+      if (padDist(pd, { a: [h.x, h.y], b: [h.x, h.y], r: h.drill / 2 }) < clearance - eps) violations.push(`hole/pad ${pd.ref}.${pd.num} too close`);
+    }
+  }
   for (const pd of pads) {
     const hole = board.components.find((c) => c.ref === pd.ref).hole;
     const inOwn = (q) => q[0] >= hole[0] && q[0] <= hole[2] && q[1] >= hole[1] && q[1] <= hole[3];
@@ -319,7 +355,10 @@ function checkKicad(board) {
   if (segs.length !== expectSegs) bad.push(`${segs.length} segments, expected ${expectSegs}`);
   if (vias.length !== board.vias.length) bad.push(`${vias.length} vias, expected ${board.vias.length}`);
   if (zones.length !== board.zones.length) bad.push(`${zones.length} zones, expected ${board.zones.length}`);
-  if (fps.length !== board.components.length) bad.push(`${fps.length} footprints, expected ${board.components.length}`);
+  const biteGroups = new Set((board.holes ?? []).map((h) => h.group)).size;
+  if (fps.length !== board.components.length + biteGroups) bad.push(`${fps.length} footprints, expected ${board.components.length} + ${biteGroups} mouse-bite sets`);
+  const npth = fps.flatMap((fp) => children(fp, 'pad').filter((pad) => pad[2] === 'np_thru_hole')).length;
+  if (npth !== (board.holes ?? []).length) bad.push(`${npth} unplated holes, expected ${(board.holes ?? []).length}`);
   const noNet = [...segs, ...vias, ...zones].filter((n) => !netOk(n)).length;
   if (noNet) bad.push(`${noNet} copper items with a missing or unknown net`);
 
@@ -331,6 +370,7 @@ function checkKicad(board) {
     const ref = children(fp, 'property').find((p) => p[1].s === 'Reference')[2].s;
     const rad = (A * Math.PI) / 180;
     for (const pad of children(fp, 'pad')) {
+      if (pad[2] === 'np_thru_hole') continue;
       if (!netOk(pad)) bad.push(`${ref} pad ${pad[1].s} has no net`);
       const pat = child(pad, 'at');
       const [lx, ly] = [+pat[1], +pat[2]];
@@ -346,6 +386,31 @@ function checkKicad(board) {
 
 // Copper and silkscreen must stay on the board: every track point, via and zone vertex
 // inside the outline.
+// Every track segment at 0°, 45° or 90°. Segments under 0.2 mm are skipped: mitred offsets in
+// whole µm leave a few short ones a degree or two off on any board. So is anything within
+// 10 mm of a shaped outline: the outline isn't snapped and rings keep its angles there, as on
+// a snapped board (rings round the logo's cut-out reach 6 mm out at 120 mm on both).
+function checkStraight(board) {
+  const angle = (dx, dy) => ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 180;
+  const edges = board.outline.flatMap((poly) => poly.map((a, i) => [a, poly[(i + 1) % poly.length]]));
+  const distance = ([x, y], [a, b]) => {
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const t = Math.max(0, Math.min(1, ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy || 1)));
+    return Math.hypot(x - a[0] - t * dx, y - a[1] - t * dy);
+  };
+  const shaped = board.outline.length > 1 || board.outline[0].length > 4;
+  const alongOutline = (p, q) => shaped && edges.some((e) => distance([(p[0] + q[0]) / 2, (p[1] + q[1]) / 2], e) < 10);
+  for (const t of board.tracks) {
+    for (let i = 1; i < t.pts.length; i++) {
+      const dx = t.pts[i][0] - t.pts[i - 1][0], dy = t.pts[i][1] - t.pts[i - 1][1];
+      if (Math.hypot(dx, dy) < 0.2) continue;
+      const deg = angle(dx, dy) % 45;
+      if (Math.min(deg, 45 - deg) > 1 && !alongOutline(t.pts[i - 1], t.pts[i])) return [`track at ${((Math.atan2(dy, dx) * 180) / Math.PI).toFixed(1)}° near ${t.pts[i].map((v) => v.toFixed(2))}`];
+    }
+  }
+  return [];
+}
+
 function checkOutline(board) {
   const inside = (x, y) => {
     let c = false;
@@ -460,13 +525,18 @@ function checkSheets(images) {
     ['badge', { outline: 'contour', artWidth: 50 }, 7],
     ['cat', { parts: false, artWidth: 40 }, 1],
   ];
-  const items = pieces.map(([image, params, need], n) => {
+  const boardOf = (source, params) => {
     const p = { ...DEFAULTS, ...params };
-    const { board } = generate({ top: images[image] }, pick(p, false), { top: pick(p, true), bottom: pick(DEFAULTS, true) });
-    return { key: String(n), board, need };
-  });
+    return generate({ top: source }, pick(p, false), { top: pick(p, true), bottom: pick(DEFAULTS, true) }).board;
+  };
+  const items = pieces.map(([image, params, need], n) => ({ key: String(n), board: boardOf(images[image], params), need }));
+  // The logo's flipped version, made from the mirrored image as the app does: its twin.
+  const twin = { key: 'logo flipped', board: boardOf(mirrored(images.logo), pieces[0][1]), need: 3 };
+  items[0].twin = twin;
+  items.push(twin);
   const thin = { key: 'thin', need: 5, board: { ...items[0].board, width: 40, height: 1 } }; // left out, not squeezed in
-  const options = { width: 200, height: 150, gap: 2, rim: 5, prints: 2, trim: true };
+  const options = { width: 200, height: 150, gap: 1.6, web: 2, rim: 5, prints: 2, trim: true, pairs: true, biteOffset: 0.5 };
+  const space = 2 * options.gap + options.web; // milled gap, frame web, milled gap
   const plan = planSheets([...items, thin], options);
   if (plan.thin.length !== 1) bad.push(`${plan.thin.length} thin pieces reported`);
   if (plan.unfit.length) bad.push(`${plan.unfit.length} did not fit`);
@@ -474,10 +544,31 @@ function checkSheets(images) {
     const on = plan.sheets.flatMap((s) => s.placements).filter((p) => p.item === item).length;
     if (on !== Math.ceil(item.need / options.prints)) bad.push(`${on} copies of a piece needing ${item.need}`);
   }
+  // Twins lie side by side as mirror images: same row, turned the other way, a frame web apart.
+  const all = plan.sheets.flatMap((s, n) => s.placements.map((p) => ({ ...p, sheet: n })));
+  const width = (p) => (p.rot % 180 ? p.item.board.height : p.item.board.width);
+  const beside = all.filter((a) => a.item === items[0]).filter((a) => all.some((b) => b.item === twin && b.sheet === a.sheet && b.rot === (360 - a.rot) % 360 && Math.abs(b.y - a.y) < 1e-6 && (Math.abs(b.x - (a.x + width(a) + space)) < 1e-6 || Math.abs(a.x - (b.x + width(b) + space)) < 1e-6)));
+  if (beside.length !== Math.ceil(3 / options.prints)) bad.push(`${beside.length} logo pieces beside their mirror twin`);
   for (const [s, { placements, width, height }] of plan.sheets.entries()) {
-    const board = buildSheet(placements, { width, height, gap: options.gap }, `sheet ${s + 1}`);
+    const board = buildSheet(placements, { width, height, gap: options.gap, mouseBites: true, biteOffset: options.biteOffset }, `sheet ${s + 1}`);
+    // Mouse bites sit off the pieces: no hole comes nearer a piece than biteOffset, less the
+    // 0.15 mm a side may bow under a tab.
+    const shapes = placements.map(placedOutline);
+    for (const h of board.holes) {
+      const near = Math.min(...shapes.flat().flatMap((poly) => poly.map((q, i) => pointSeg([h.x, h.y], q, poly[(i + 1) % poly.length]))));
+      if (near - h.drill / 2 < options.biteOffset - 0.16) { bad.push(`sheet ${s + 1}: mouse bite ${h.group} ${(near - h.drill / 2).toFixed(2)} mm from a piece`); break; }
+    }
+    // Every piece hangs from the frame by at least two mouse-bite tabs, five holes each.
+    placements.forEach((_, n) => {
+      const sets = new Set(board.holes.filter((h) => h.group.startsWith(`MB${n + 1}_`)).map((h) => h.group));
+      if (sets.size < 2) bad.push(`sheet ${s + 1} piece ${n + 1} has ${sets.size} mouse-bite tabs`);
+    });
+    if (board.holes.length !== new Set(board.holes.map((h) => h.group)).size * 5) bad.push(`sheet ${s + 1}: mouse-bite sets without 5 holes`);
     if (width > options.width || height > options.height) bad.push(`sheet ${s + 1} is ${width} × ${height}`);
     if (board.loose.length) bad.push(`sheet ${s + 1}: ${board.loose.length} pieces loose`);
+    // Every piece in a window of its own: the frame web between two pieces was milled away
+    // once (a 2 mm web taken for a sliver).
+    if (board.stats.windows !== placements.length) bad.push(`sheet ${s + 1}: ${board.stats.windows} frame windows for ${placements.length} pieces`);
     // Geometry, not the tab bookkeeping: everything has to be one piece of board.
     if (islands(board.outline).length !== 1) bad.push(`sheet ${s + 1} falls apart into ${islands(board.outline).length} pieces`);
     bad.push(...checkClearance(board, DEFAULTS.clearance, 'F'), ...checkNets(board), ...checkOutline(board), ...checkEdge(board), ...checkKicad(board));
@@ -492,6 +583,60 @@ function checkSheets(images) {
     }
   }
   return { bad, sheets: plan.sheets.length, pieces: plan.pieces };
+}
+
+// ---- colour mode -----------------------------------------------------------------
+
+// Auto colours find the palette's three colours (not the white background), and matching sends
+// gold and teal, nearly the same grey, to different tones.
+function checkColors(images) {
+  const bad = [];
+  const src = images.palette;
+  const picked = pickColors(colorSamples([src]), 3);
+  const want = [PALETTE.navy, PALETTE.teal, PALETTE.gold];
+  const dE = (a, b) => Math.hypot(...rgbToLab(...a).map((v, i) => v - rgbToLab(...b)[i]));
+  picked.forEach((hex, i) => {
+    const d = dE(hexToRgb(hex), want[i]);
+    if (d > 6) bad.push(`auto colour ${i + 1} is ${hex}, ${d.toFixed(1)} from the palette`);
+  });
+  const labels = colorLabels(src.imageData, null, picked, 40);
+  const at = (x, y) => labels[y * W + x];
+  if (at(256, 40) !== 2 || at(161, 93) !== 1 || at(265, 200) !== 0 || at(5, 5) !== -1) bad.push(`labels ${[at(256, 40), at(161, 93), at(265, 200), at(5, 5)]}`);
+  return bad;
+}
+
+// A mirrored board is a board like any other (clearance, nets, edge, KiCad), and really the
+// mirror image: every track point, via and pad of the original lands at width − x.
+function checkMirror(images) {
+  const bad = [];
+  const cases = [['cat', {}], ['tones', threeTones('grid', 'maze', 'silk-hatch')], ['logo', { outline: 'alpha', partList: MANY_PARTS }]];
+  for (const [image, params] of cases) {
+    const p = { ...DEFAULTS, ...params, artWidth: 90 };
+    const { board } = generate({ top: images[image] }, pick(p, false), { top: pick(p, true), bottom: pick(DEFAULTS, true) });
+    const m = mirrorBoard(board);
+    const issues = [...checkClearance(m, p.clearance, 'F'), ...checkNets(m), ...checkOutline(m), ...checkEdge(m), ...checkKicad(m)];
+    const W = board.width;
+    const key = ([x, y]) => `${(W - x).toFixed(3)},${y.toFixed(3)}`;
+    const has = new Set(m.tracks.flatMap((t) => t.pts.map(([x, y]) => `${x.toFixed(3)},${y.toFixed(3)}`)));
+    if (board.tracks.some((t) => t.pts.some((q) => !has.has(key(q))))) issues.push('a track point is not mirrored');
+    const padsAt = new Set(m.pads.map((pd) => `${pd.x.toFixed(3)},${pd.y.toFixed(3)},${pd.w.toFixed(3)},${pd.h.toFixed(3)}`));
+    if (board.pads.some((pd) => !padsAt.has(`${(W - pd.x).toFixed(3)},${pd.y.toFixed(3)},${pd.w.toFixed(3)},${pd.h.toFixed(3)}`))) issues.push('a pad is not where the mirror puts it');
+    if (issues.length) bad.push(`${image}: ${issues.length} problems, e.g. ${issues.slice(0, 2).join('; ')}`);
+  }
+  return bad;
+}
+
+// A source turned over left to right, as rasterize(…, { flipX }) gives it.
+function mirrored({ imageData: { data, width: w, height: h }, alpha }) {
+  const d = new Uint8ClampedArray(data.length), a = alpha && new Uint8ClampedArray(alpha.length);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const from = y * w + (w - 1 - x), to = y * w + x;
+      d.set(data.subarray(from * 4, from * 4 + 4), to * 4);
+      if (a) a[to] = alpha[from];
+    }
+  }
+  return { imageData: { data: d, width: w, height: h }, alpha: a, width: w, height: h };
 }
 
 // ---- run -------------------------------------------------------------------------
@@ -515,12 +660,13 @@ for (const size of SIZES) {
       ...checkEdge(board),
       ...(p.outline === 'alpha' ? checkCorners(board, size / W) : []),
       ...checkKicad(board),
+      ...(c.straight ? checkStraight(board) : []),
     ];
     const widths = new Set(board.tracks.filter((t) => !board.pads.some((pd) => pd.net === t.net)).map((t) => t.width)).size;
-    const styleOf = (q) => (q.tones >= 3 ? [q.style1, q.style2, q.style3] : q.tones === 2 ? [q.style1, q.style2] : [q.style1]).join('+');
+    const styleOf = (q) => Array.from({ length: q.tones }, (_, i) => q[`style${i + 1}`]).join('+');
     const styles = c.bottom ? `top ${styleOf(p)} / bottom ${styleOf(sides.bottom)}` : p.tones >= 3 ? styleOf(p) : `${c.image} defaults`;
     const extra = Object.keys(c.params)
-      .filter((k) => !/^(tones|t\d|style\d|layers)$/.test(k))
+      .filter((k) => !/^(tones|t\d+|style\d+|layers)$/.test(k))
       .map((k) => (k === 'partList' ? `parts=${c.params[k].reduce((n, r) => n + r.count, 0)}` : `${k}=${c.params[k]}`))
       .join(' ');
     console.log(
@@ -536,6 +682,12 @@ for (const size of SIZES) {
 const batchBad = await checkBatch();
 console.log(`${batchBad.length ? 'FAIL' : 'ok  '} batch ZIP round trip${batchBad.length ? `: ${batchBad.join('; ')}` : ''}`);
 if (batchBad.length) failed++;
+const colorBad = checkColors(images);
+console.log(`${colorBad.length ? 'FAIL' : 'ok  '} colour mode: auto colours and matching${colorBad.length ? `: ${colorBad.join('; ')}` : ''}`);
+if (colorBad.length) failed++;
+const mirrorBad = checkMirror(images);
+console.log(`${mirrorBad.length ? 'FAIL' : 'ok  '} mirrored boards${mirrorBad.length ? `: ${mirrorBad.join('; ')}` : ''}`);
+if (mirrorBad.length) failed++;
 const sheetResult = checkSheets(images);
 console.log(`${sheetResult.bad.length ? 'FAIL' : 'ok  '} sheets: ${sheetResult.pieces} pieces on ${sheetResult.sheets}${sheetResult.bad.length ? `\n      ${sheetResult.bad.length} violations, e.g. ${sheetResult.bad.slice(0, 4).join('; ')}` : ''}`);
 if (sheetResult.bad.length) failed++;

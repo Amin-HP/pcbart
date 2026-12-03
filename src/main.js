@@ -1,8 +1,9 @@
 import './style.css';
-import { SCHEMA, BOARD_DEFAULTS, SIDE_DEFAULTS, SIDE_KEYS, STYLES, STYLE_COLORS, fabWarnings } from './params.js';
+import { SCHEMA, BOARD_DEFAULTS, SIDE_DEFAULTS, SIDE_KEYS, STYLES, STYLE_COLORS, MAX_TONES, fabWarnings } from './params.js';
 import { buildControls } from './ui/controls.js';
 import { loadImageFile, loadImageUrl, imageToDataUrl, rasterize } from './image/load.js';
 import { toGray, toneThresholds, opaquePixels } from './image/raster.js';
+import { colorSamples, pickColors, rgbToHex } from './image/color.js';
 import { SAMPLES } from './samples.js';
 import { generate } from './gen/generate.js';
 import { legacyPartList } from './gen/components.js';
@@ -14,6 +15,7 @@ import { zip } from './export/zip.js';
 import { download } from './export/download.js';
 import { readBatch, outputFiles, sheetsCsv } from './batch.js';
 import { planSheets, buildSheet, sheetUse } from './gen/sheet.js';
+import { mirrorBoard } from './gen/mirror.js';
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
@@ -60,7 +62,7 @@ let statsLine = '';
 let imageCount = 0; // ids for loaded images, so settingsKey() can tell images apart
 // Parts the user moved or rotated, by reference, in shape coordinates.
 let placement = {};
-// The open batch, or null: { name, entries, panels, current, scale, grays, token, job }.
+// The open batch, or null: { name, entries, panels, current, scale, grays, colors, token, job }.
 let batch = null;
 let viewer3d = null; // created on first visit to the 3D tab
 let refit3d = true;
@@ -106,10 +108,12 @@ for (const name of SIDES) {
   const side = sides[name];
   side.ui = sidePanel(name);
   side.controls = buildControls(() => side.ui.controls, SCHEMA.filter((s) => s.step === 'image'), side.params, (p) => {
-    // Auto thresholds follow the image: they are worked out again whenever what they are
-    // computed from changes. Moving a threshold by hand switches them off for this side.
-    if (/^t\d$/.test(p.key)) side.controls.set('autoThresholds', false);
-    else if (side.params.autoThresholds && ['autoThresholds', 'tones', 'invert', 'mirror', 'workRes'].includes(p.key)) autoTones(name);
+    if (p.pick) return startPicking(name, p.key);
+    // Auto thresholds and colours follow the image: they are worked out again whenever what
+    // they come from changes. Setting one by hand switches them off for this side.
+    if (/^t\d+$/.test(p.key)) side.controls.set('autoThresholds', false);
+    else if (/^c\d+$/.test(p.key)) side.controls.set('autoColors', false);
+    else if (['autoThresholds', 'autoColors', 'toneMode', 'tones', 'invert', 'mirror', 'workRes'].includes(p.key)) autoFit(name);
     // Re-reading the image at a new resolution is slow too; it waits for Update.
     if (p.reload) side.stale = true;
     recordChange();
@@ -204,7 +208,7 @@ async function setImage(name, url, label, options = {}) {
     $('#project-name').textContent = label;
   }
   rasterizeSide(name);
-  if (sides[name].params.autoThresholds && !options.keepTones) autoTones(name);
+  if (!options.keepTones) autoFit(name);
   refit = refit3d = true;
   recordChange();
   regenerate();
@@ -225,6 +229,22 @@ function rasterizeSide(name) {
   const flipX = (name === 'bottom') !== !!side.params.mirror;
   if (side.image) side.source = rasterize(side.image, side.params.workRes, { flipX });
   side.stale = false;
+}
+
+// Whichever of auto thresholds / auto colours the side's tone mode uses, if it is on.
+function autoFit(name) {
+  const p = sides[name].params;
+  if (p.toneMode === 'color') {
+    if (p.autoColors) autoColors(name);
+  } else if (p.autoThresholds) autoTones(name);
+}
+
+// The image's main colours, one per tone. Batch panels share them, found in all panels.
+function autoColors(name) {
+  const side = sides[name];
+  if (!side.source) return;
+  const samples = name === 'top' && batch?.current ? batch.colors : colorSamples([side.source]);
+  pickColors(samples, side.params.tones).forEach((hex, i) => side.controls.set(`c${i + 1}`, hex));
 }
 
 // Splits a side's histogram into its current number of tones.
@@ -308,12 +328,16 @@ async function openProject(file) {
       // Before shading, a tone's lines had one width (the board's trace width, or the
       // silkscreen line for hatching) and thresholds were always the saved ones.
       if (saved[name]?.params && !('wMin1' in sideParams)) {
-        for (let i = 1; i <= 4; i++) {
+        for (let i = 1; i <= MAX_TONES; i++) {
           const w = sideParams[`style${i}`] === 'silk-hatch' ? sideParams.silkWidth ?? SIDE_DEFAULTS.silkWidth : params.traceWidth ?? BOARD_DEFAULTS.traceWidth;
           sideParams[`wMin${i}`] = sideParams[`wMax${i}`] = w;
         }
         sideParams.autoThresholds = false;
       }
+      // Before each tone had its own 45° setting, one setting covered every tone.
+      if (sideParams.octilinear === false && !('snap1' in sideParams)) for (let i = 1; i <= MAX_TONES; i++) sideParams[`snap${i}`] = false;
+      // Before tracks had a setting of their own, they followed the shape.
+      for (let i = 1; i <= MAX_TONES; i++) if (sideParams[`snap${i}`] === false && !(`snapTracks${i}` in sideParams)) sideParams[`snapTracks${i}`] = false;
       for (const key of SIDE_KEYS) sides[name].controls.set(key, sideParams[key] ?? SIDE_DEFAULTS[key]);
     }
     view.mode = project.view?.mode ?? 'real';
@@ -578,6 +602,61 @@ async function update3d() {
 const BACKGROUND = [12, 12, 12]; // tone-map background, matches the neutral UI
 const STYLE_LABELS = Object.fromEntries(STYLES);
 
+// ---- picking a tone's colour from the original ---------------------------
+
+let picking = null; // { name, key } while waiting for a click on the original
+
+function startPicking(name, key) {
+  picking = { name, key };
+  $('#original').classList.add('picking');
+  setStatus(`Click the original to pick Tone ${key.slice(1)}'s colour · Esc cancels`, false);
+}
+
+function stopPicking(message) {
+  picking = null;
+  $('#original').classList.remove('picking');
+  if (message) setStatus(message, false);
+  else syncButtons();
+}
+
+// The click lands on the shown image (scaled to fit, maybe mirrored by CSS); the colour comes
+// from the raster the board is made from (also maybe mirrored), averaged over 3 × 3 pixels.
+$('#original').addEventListener('click', (e) => {
+  if (!picking) return;
+  const { name, key } = picking;
+  const side = sides[name];
+  const img = e.currentTarget, src = side.source;
+  if (!src) return stopPicking();
+  const r = img.getBoundingClientRect();
+  const k = Math.min(r.width / img.naturalWidth, r.height / img.naturalHeight);
+  const w = img.naturalWidth * k, h = img.naturalHeight * k;
+  let u = (e.clientX - r.left - (r.width - w) / 2) / w;
+  const v = (e.clientY - r.top - (r.height - h) / 2) / h;
+  if (u < 0 || u > 1 || v < 0 || v > 1) return;
+  if (img.classList.contains('mirror')) u = 1 - u;
+  if ((name === 'bottom') !== !!side.params.mirror) u = 1 - u;
+  const { data, width: W, height: H } = src.imageData;
+  const cx = Math.min(W - 1, Math.floor(u * W)), cy = Math.min(H - 1, Math.floor(v * H));
+  if (src.alpha && src.alpha[cy * W + cx] < 128) return stopPicking('That spot is transparent: nothing was picked');
+  const sum = [0, 0, 0];
+  let n = 0;
+  for (let y = Math.max(0, cy - 1); y <= Math.min(H - 1, cy + 1); y++) {
+    for (let x = Math.max(0, cx - 1); x <= Math.min(W - 1, cx + 1); x++) {
+      if (src.alpha && src.alpha[y * W + x] < 128) continue;
+      for (let c = 0; c < 3; c++) sum[c] += data[(y * W + x) * 4 + c];
+      n++;
+    }
+  }
+  side.controls.set(key, rgbToHex(sum.map((s) => s / n)));
+  side.controls.set('autoColors', false);
+  stopPicking();
+  recordChange();
+  markPending();
+});
+addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && picking) stopPicking();
+});
+
 function drawTones() {
   const name = view.imageSide;
   const side = sides[name];
@@ -598,7 +677,7 @@ function drawTones() {
     $('#tone-legend').replaceChildren();
     return;
   }
-  const { width: w, height: h, gray, tones, darkest } = info;
+  const { width: w, height: h, gray, labels, tones, darkest } = info;
   c.width = w;
   c.height = h;
   const ctx = c.getContext('2d');
@@ -611,7 +690,7 @@ function drawTones() {
     return [dark, Math.max(0.02, t.threshold - dark)];
   });
   for (let i = 0; i < gray.length; i++) {
-    const k = tones.findIndex((t) => gray[i] < t.threshold);
+    const k = labels ? labels[i] : tones.findIndex((t) => gray[i] < t.threshold);
     if (k >= 0) counts[k]++;
     let [r, g, b] = BACKGROUND;
     if (k >= 0) {
@@ -638,6 +717,14 @@ function drawTones() {
       label.textContent = `Tone ${t.index} · ${STYLE_LABELS[t.style]}`;
       const pct = document.createElement('small');
       pct.textContent = `${((100 * counts[k]) / gray.length).toFixed(0)}%`;
+      // By colour, the colour the tone was picked by, next to its texture.
+      if (labels) {
+        const picked = document.createElement('i');
+        picked.className = 'picked';
+        picked.style.background = t.color;
+        picked.title = t.color;
+        item.append(picked);
+      }
       item.append(swatch, label, pct);
       return item;
     }),
@@ -945,7 +1032,7 @@ async function openBatch(file) {
     }
     // Panels decode the way setImage stores an image, so a panel's board here is the one
     // the Board step shows. A small copy of each goes into the shared thresholds.
-    const grays = [];
+    const grays = [], smalls = [];
     let transparent = false;
     for (const [i, panel] of panels.entries()) {
       setStatus(`Reading ${panel.file} (${i + 1} of ${panels.length})…`, false);
@@ -958,6 +1045,7 @@ async function openBatch(file) {
         panel.longest = (panel.widthMm ?? sides.top.params.artWidth) * Math.max(1, ih / iw);
         const small = rasterize(image, 128);
         grays.push(opaquePixels(toGray(small.imageData), small.alpha));
+        smalls.push(small);
         transparent ||= !!small.alpha;
       } finally {
         URL.revokeObjectURL(blobUrl);
@@ -966,7 +1054,7 @@ async function openBatch(file) {
     const allGrays = new Float32Array(grays.reduce((n, g) => n + g.length, 0));
     grays.reduce((at, g) => (allGrays.set(g, at), at + g.length), 0);
 
-    batch = { name: file.name.replace(/\.zip$/i, ''), entries, panels, current: null, scale: 1, grays: allGrays, token: 0, job: null };
+    batch = { name: file.name.replace(/\.zip$/i, ''), entries, panels, current: null, scale: 1, grays: allGrays, colors: colorSamples(smalls), token: 0, job: null };
     $('#batch-name').textContent = `${file.name} · ${panels.length} image${panels.length > 1 ? 's' : ''}${csv ? ` · ${csv}` : ''}`;
     $('#batch-grid').replaceChildren(...panels.map((p) => (p.card = panelCard(p))));
     $('#batch-empty').hidden = true;
@@ -1021,7 +1109,7 @@ $('#batch-scale').addEventListener('change', refreshBatchView);
 
 // Laid out on demand: the Sheets view makes every board it needs (the flipped ones are
 // extra), nests them, and keeps the result until a setting or a count changes.
-const sheetOptions = { width: 200, height: 200, gap: 2, rim: 5, prints: 5, trim: true };
+const sheetOptions = { width: 200, height: 200, gap: 1.6, web: 2, rim: 5, prints: 5, trim: true, pairs: true, labels: true, flipMode: 'mirror', mouseBites: true, biteOffset: 0.5 };
 const sheetControls = buildControls(
   () => $('#sheet-controls'),
   [{
@@ -1031,8 +1119,20 @@ const sheetControls = buildControls(
       { key: 'width', label: 'Sheet width', type: 'range', min: 50, max: 600, step: 10, unit: 'mm' },
       { key: 'height', label: 'Sheet height', type: 'range', min: 50, max: 600, step: 10, unit: 'mm' },
       { key: 'trim', label: 'Trim each sheet to its pieces', type: 'checkbox' },
-      { key: 'gap', label: 'Gap between pieces', type: 'range', min: 1.5, max: 6, step: 0.5, unit: 'mm' },
-      { key: 'rim', label: 'Frame width', type: 'range', min: 3, max: 20, step: 1, unit: 'mm' },
+      {
+        key: 'flipMode',
+        label: 'Flipped pieces',
+        type: 'select',
+        options: [['mirror', 'Mirrored copy'], ['regenerate', 'Generated again']],
+      },
+      { key: 'pairs', label: 'Keep flipped pieces beside their twin', type: 'checkbox' },
+      { key: 'labels', label: 'Show piece IDs (preview only)', type: 'checkbox' },
+      { key: 'gap', label: 'Milled gap', type: 'range', min: 1.2, max: 6, step: 0.1, unit: 'mm' },
+      { key: 'web', label: 'Frame between pieces', type: 'range', min: 1.5, max: 10, step: 0.5, unit: 'mm' },
+      { key: 'rim', label: 'Frame around the sheet', type: 'range', min: 3, max: 20, step: 1, unit: 'mm' },
+      { key: 'mouseBites', label: 'Mouse bites on tabs', type: 'checkbox' },
+      { key: 'biteOffset', label: 'Bites away from piece', type: 'range', min: 0, max: 1.5, step: 0.1, unit: 'mm', visibleIf: (s) => s.mouseBites },
+      { type: 'note', text: 'Each piece sits in its own frame window, held by one 5 mm tab per side. Mouse bites: five 0.6 mm unplated holes per tab, set off the piece so breaking can’t chip it; file the small nub flat. JLCPCB recommends a 1.6–2 mm milled gap.' },
     ],
   }],
   sheetOptions,
@@ -1077,9 +1177,17 @@ async function makeSheets(token) {
     setStatus(`Making boards for the sheets… ${n + 1} of ${wanted.length}`, false);
     await pause();
     if (token !== batch.token) return null;
-    items.push({ ...w, key: `${w.panel.path}/${w.flipped}`, board: await panelBoard(w.panel, settings, w.flipped) });
+    // A mirrored copy is the as-is board turned over (identical art); otherwise the flipped piece
+    // is generated from the mirrored image.
+    const copy = w.flipped && sheetOptions.flipMode === 'mirror';
+    const board = copy ? mirrorBoard(await panelBoard(w.panel, settings)) : await panelBoard(w.panel, settings, w.flipped);
+    const boardKey = `${w.panel[w.flipped && !copy ? 'madeFlipped' : 'made'].key}${copy ? '/mirror' : ''}`;
+    items.push({ ...w, key: `${w.panel.path}/${w.flipped}`, board, boardKey });
   }
-  const key = JSON.stringify([items.map((i) => [i.key, i.need, i.panel[i.flipped ? 'madeFlipped' : 'made'].key]), sheetOptions]);
+  // A panel's flipped version is its as-is version's twin.
+  for (const item of items) if (!item.flipped) item.twin = items.find((o) => o.flipped && o.panel === item.panel);
+  const { labels: _labels, ...layout } = sheetOptions; // labels only change the preview
+  const key = JSON.stringify([items.map((i) => [i.key, i.need, i.boardKey]), layout]);
   if (batch.sheets?.key === key) return batch.sheets;
   setStatus('Arranging pieces on sheets…', false);
   await pause();
@@ -1092,7 +1200,7 @@ async function makeSheets(token) {
     if (token !== batch.token) return null;
     const label = `${batch.name} sheet ${s + 1} of ${plan.sheets.length}`;
     const size = { width, height };
-    sheets.push({ placements, ...size, board: buildSheet(placements, { ...size, gap: sheetOptions.gap }, label), use: sheetUse(placements, size) });
+    sheets.push({ placements, ...size, board: buildSheet(placements, { ...size, gap: sheetOptions.gap, mouseBites: sheetOptions.mouseBites, biteOffset: sheetOptions.biteOffset }, label), use: sheetUse(placements, size) });
   }
   const options = { ...sheetOptions };
   const need = items.reduce((sum, i) => (plan.thin.includes(i) ? sum : sum + i.need), 0);
@@ -1114,7 +1222,8 @@ async function refreshSheets() {
   const layers = { ...view.layers, source: false, shape: false };
   const cards = [];
   for (const [s, sheet] of out.sheets.entries()) {
-    if (sheet.url && sheet.look === JSON.stringify([state.maskColor, state.finish, layers])) {
+    const look = JSON.stringify([state.maskColor, state.finish, layers, sheetOptions.labels]);
+    if (sheet.url && sheet.look === look) {
       cards.push(sheet.card);
       continue;
     }
@@ -1123,10 +1232,11 @@ async function refreshSheets() {
     if (token !== batch.token) return;
     const { board } = sheet;
     const k = Math.min(1800 / board.width, 1800 / board.height);
-    const svg = renderSVG(board, { mode: 'real', layers, finish: state.finish, maskColor: state.maskColor, forExport: true, side: 'top', mirror: false, pixelSize: [Math.round(board.width * k), Math.round(board.height * k)] });
+    let svg = renderSVG(board, { mode: 'real', layers, finish: state.finish, maskColor: state.maskColor, forExport: true, side: 'top', mirror: false, pixelSize: [Math.round(board.width * k), Math.round(board.height * k)] });
+    if (sheetOptions.labels) svg = svg.replace(/<\/svg>\s*$/, `${pieceLabels(sheet.placements)}</svg>`);
     URL.revokeObjectURL(sheet.url);
     sheet.url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
-    sheet.look = JSON.stringify([state.maskColor, state.finish, layers]);
+    sheet.look = look;
     sheet.card = sheetCard(sheet, s, out);
     cards.push(sheet.card);
   }
@@ -1146,22 +1256,72 @@ async function refreshSheets() {
 
 const itemName = (item) => `${item.panel.id}${item.flipped ? ' flipped' : ''}`;
 
+// Each piece's ID over its middle, flipped ones marked, for the preview only (never on the board).
+function pieceLabels(placements) {
+  const esc = (t) => t.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
+  return placements
+    .map(({ item, rot, x, y }) => {
+      const [w, h] = rot % 180 ? [item.board.height, item.board.width] : [item.board.width, item.board.height];
+      const text = item.flipped ? `${item.panel.id} ⇆` : item.panel.id;
+      const size = Math.max(1.2, Math.min(3, (0.9 * w) / (0.62 * text.length), h * 0.4));
+      return `<text x="${(x + w / 2).toFixed(2)}" y="${(y + h / 2).toFixed(2)}" font-size="${size.toFixed(2)}" text-anchor="middle" dominant-baseline="central" font-family="system-ui, sans-serif" font-weight="600" fill="#fff" stroke="#000" stroke-width="${(size * 0.18).toFixed(2)}" paint-order="stroke">${esc(text)}</text>`;
+    })
+    .join('');
+}
+
 function sheetCard(sheet, s, out) {
-  const card = document.createElement('button');
-  card.type = 'button';
+  const card = document.createElement('div');
   card.className = 'sheet-card';
-  card.title = 'Click for a bigger view';
   const img = new Image();
   img.alt = `Sheet ${s + 1}`;
   img.src = sheet.url;
+  img.title = 'Click for a bigger view';
+  img.addEventListener('click', () => card.classList.toggle('wide'));
   const title = document.createElement('b');
   title.textContent = `Sheet ${s + 1} of ${out.sheets.length}`;
   const info = document.createElement('small');
   info.textContent = `${sheet.placements.length} pieces · ${Math.round(sheet.use * 100)} % of the sheet · ${sheet.width} × ${sheet.height} mm`;
-  card.append(img, title, info);
-  card.addEventListener('click', () => card.classList.toggle('wide'));
+  // The file a fab wants: only this sheet's Gerbers, at the top of the ZIP.
+  const gerbers = document.createElement('button');
+  gerbers.type = 'button';
+  gerbers.className = 'btn small';
+  gerbers.textContent = 'Gerber ZIP';
+  gerbers.title = 'Ready to upload to JLCPCB, PCBWay…';
+  gerbers.addEventListener('click', () => {
+    const name = sheetFileName(s);
+    download(`${name}-gerbers.zip`, zip(fabricationFiles(sheet.board, name)), 'application/zip');
+    setStatus(`Downloaded ${name}-gerbers.zip · upload this file to the fab as it is`, false);
+  });
+  const head = document.createElement('div');
+  head.className = 'sheet-head';
+  head.append(title, gerbers);
+  card.append(img, head, info);
   return card;
 }
+
+const sheetFileName = (s) => `${slug(batch.name)}-sheet-${s + 1}`;
+
+// The bundle holds ZIPs, which fabs can't read; this says what to upload.
+const SHEETS_README = (count, prints) => `PCB Art sheets
+
+${count} sheet${count === 1 ? '' : 's'}, each to be ordered ${prints} time${prints === 1 ? '' : 's'}.
+
+To order a sheet, upload its *-sheet-N-gerbers.zip to the fab (JLCPCB, PCBWay...) as it is.
+Don't upload this ZIP: it holds other ZIPs, and a fab looks for Gerber files at the top.
+
+  *-gerbers.zip   Gerber + drill files of one sheet, ready to upload
+  *-kicad.zip     the same sheet as a KiCad project, to edit or check
+  *.svg           a drawing of the sheet
+  sheets.csv      every piece: which sheet, where, turned how, flipped or not
+
+Each piece sits in its own window of the frame and hangs from it by one 5 mm tab per side.
+The tabs have mouse bites: five 0.6 mm unplated holes (the -NPTH.drl file), set a little off
+the piece so breaking can't chip its edge. Bend each tab to break it, then file the small nub
+left on the piece flat.
+
+Fabs often charge per separate design on a board, and count every piece that can be cut out
+as one. Their engineers may also move mouse bites. Check the quote and review before you order.
+`;
 
 // One ZIP per sheet, ready to upload to a fab, its KiCad project and drawing, and a list of
 // what went where. It's a separate download from the 3D ZIP: this one is for the fab.
@@ -1175,15 +1335,16 @@ async function exportSheets(job) {
     setStatus(`Writing sheet ${s + 1} of ${out.sheets.length}…`, false);
     await pause();
     if (job.cancelled) return setStatus('Export cancelled, nothing was downloaded', false);
-    const sheetName = `${slug(name)}-sheet-${s + 1}`;
+    const sheetName = sheetFileName(s);
     files[`${sheetName}-gerbers.zip`] = zip(fabricationFiles(board, sheetName));
     files[`${sheetName}-kicad.zip`] = zip(kicadFiles(board, sheetName));
     files[`${sheetName}.svg`] = renderSVG(board, { mode: 'real', layers: { ...view.layers, source: false, shape: false }, finish: state.finish, maskColor: state.maskColor, forExport: true, side: 'top', mirror: false });
   }
+  files['README.txt'] = SHEETS_README(out.sheets.length, out.options.prints);
   files['sheets.csv'] = sheetsCsv(out.sheets, out.options.prints);
   const result = zip(files);
   download(`${name}-sheets.zip`, result, 'application/zip');
-  setStatus(`Exported ${name}-sheets.zip · ${out.sheets.length} sheets to print ${out.options.prints} times each · ${(result.length / 1e6).toFixed(1)} MB`, false);
+  setStatus(`Exported ${name}-sheets.zip (${(result.length / 1e6).toFixed(1)} MB) · to order, upload each sheet's own Gerber ZIP (the button on its card, or the -gerbers.zip inside), not this file`, false);
 }
 
 // Turns every panel into a model with the settings as they were when it started. The

@@ -50,6 +50,68 @@ export function clipLines(lines, region) {
   return fromClip(ClipperLib.Clipper.OpenPathsFromPolyTree(tree));
 }
 
+// The parts of open polylines (mm) inside polygons (mm, even-odd), exactly: points it keeps are
+// the original ones, cuts land where segments cross an edge. Clipper's open-path clipping
+// (clipLines) rounds to µm and can join the pieces of a line in the wrong order, which drew
+// slanted jumps across a tone. Each stretch between crossings is in or out by its midpoint.
+export function clipPolylines(lines, polys) {
+  const edges = polys.flatMap((poly) => poly.map((p, i) => [p, poly[(i + 1) % poly.length]]));
+  if (!edges.length) return [];
+  // Edges in horizontal bands: a ray at y and a segment only meet edges in their bands.
+  let y0 = Infinity, y1 = -Infinity;
+  for (const [a, b] of edges) {
+    y0 = Math.min(y0, a[1], b[1]);
+    y1 = Math.max(y1, a[1], b[1]);
+  }
+  const N = 256, band = Math.max((y1 - y0) / N, 1e-6);
+  const bandOf = (y) => Math.max(0, Math.min(N, Math.floor((y - y0) / band)));
+  const bands = Array.from({ length: N + 1 }, () => []);
+  for (const e of edges) for (let k = bandOf(Math.min(e[0][1], e[1][1])); k <= bandOf(Math.max(e[0][1], e[1][1])); k++) bands[k].push(e);
+  const inside = (x, y) => {
+    if (y < y0 || y > y1) return false;
+    let c = false;
+    for (const [[xi, yi], [xj, yj]] of bands[bandOf(y)]) if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) c = !c;
+    return c;
+  };
+  const crossings = (a, b) => {
+    const near = new Set();
+    for (let k = bandOf(Math.min(a[1], b[1])); k <= bandOf(Math.max(a[1], b[1])); k++) for (const e of bands[k]) near.add(e);
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const ts = [];
+    for (const [p, q] of near) {
+      const ex = q[0] - p[0], ey = q[1] - p[1];
+      const den = dx * ey - dy * ex;
+      if (Math.abs(den) < 1e-15) continue; // parallel: the midpoint tests decide
+      const t = ((p[0] - a[0]) * ey - (p[1] - a[1]) * ex) / den;
+      const u = ((p[0] - a[0]) * dy - (p[1] - a[1]) * dx) / den;
+      if (t > 0 && t < 1 && u >= 0 && u <= 1) ts.push(t);
+    }
+    return ts.sort((s, t) => s - t);
+  };
+  const lerp = (a, b, t) => (t === 0 ? a : t === 1 ? b : [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+  const out = [];
+  for (const pts of lines) {
+    let cur = null;
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const a = pts[i], b = pts[i + 1];
+      const ts = [0, ...crossings(a, b), 1];
+      for (let k = 0; k + 1 < ts.length; k++) {
+        if (ts[k + 1] - ts[k] < 1e-12) continue;
+        const m = lerp(a, b, (ts[k] + ts[k + 1]) / 2);
+        if (inside(m[0], m[1])) {
+          cur ??= [lerp(a, b, ts[k])];
+          cur.push(lerp(a, b, ts[k + 1]));
+        } else if (cur) {
+          out.push(cur);
+          cur = null;
+        }
+      }
+    }
+    if (cur) out.push(cur);
+  }
+  return out;
+}
+
 // Even-odd point-in-region test against polygons in mm (outer boundaries and holes).
 export function pointInPolys(x, y, polys) {
   let inside = false;
@@ -142,7 +204,10 @@ export function separatePieces(paths, gap) {
       const near = kept.filter((k) => k.box[0] < box[2] + gap && box[0] < k.box[2] + gap && k.box[1] < box[3] + gap && box[1] < k.box[3] + gap);
       let cur = piece;
       if (near.length) {
-        const cut = difference(piece, offset(near.flatMap((k) => k.paths), gap, 'round'));
+        // Round offsets are chords of the arc, and with Clipper's coarse default steps (about 8
+        // per circle at this radius) a chord cut 0.03 mm inside it at a sharp corner: free-angle
+        // pours came out 0.23 mm apart at a 0.25 mm clearance. A fine arc plus a little more.
+        const cut = difference(piece, offset(near.flatMap((k) => k.paths), gap + 0.005, 'round', 2, 0.001));
         if (Math.abs(areaOf(cut) - areaOf(piece)) > 1e-6) {
           trimmed = true;
           const h = gap / 2 - 0.001;

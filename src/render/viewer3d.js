@@ -228,7 +228,7 @@ function boardMesh(board, maps, bottomMaps, maskColor, { solid = false } = {}) {
     shape.holes.push(...holes.map((h) => new THREE.Path(toV(h))));
     return shape;
   });
-  for (const v of board.vias) {
+  for (const v of [...board.vias, ...(board.holes ?? [])]) {
     const i = pieces.findIndex(({ outer, holes }) => pointInPolys(v.x, v.y, [outer, ...holes]));
     if (i >= 0) shapes[i].holes.push(new THREE.Path().absarc(v.x, -v.y, v.drill / 2, 0, Math.PI * 2, true));
   }

@@ -60,7 +60,8 @@ export function fabricationFiles(board, name = 'pcb-art') {
     ...(board.layers === 2 && { [`${name}-B_Silkscreen.gbo`]: legend('B', 'Legend,Bot').text() }),
     [`${name}-F_Paste.gtp`]: fPaste.text(),
     [`${name}-Edge_Cuts.gm1`]: edge.text(),
-    [`${name}-PTH.drl`]: drillFile(board),
+    [`${name}-PTH.drl`]: drillFile(board.vias, board.height, 'Plated,1,2,PTH'),
+    ...((board.holes ?? []).length && { [`${name}-NPTH.drl`]: drillFile(board.holes, board.height, 'NonPlated,1,2,NPTH') }),
     [`${name}-README.txt`]: readme(board, name),
   };
 }
@@ -168,9 +169,10 @@ class GerberLayer {
   }
 }
 
-function drillFile(board) {
+// Excellon drill file for `holes` ({ x, y, drill }): vias (plated) or mouse bites (unplated).
+function drillFile(holes, height, fileFunction) {
   const byDrill = new Map();
-  for (const v of board.vias) {
+  for (const v of holes) {
     const k = v.drill.toFixed(3);
     if (!byDrill.has(k)) byDrill.set(k, []);
     byDrill.get(k).push(v);
@@ -180,7 +182,7 @@ function drillFile(board) {
     'M48',
     `; DRILL file {PCB Art ${VERSION}} date ${new Date().toISOString()}`,
     '; FORMAT={-:-/ absolute / metric / decimal}',
-    '; #@! TF.FileFunction,Plated,1,2,PTH',
+    `; #@! TF.FileFunction,${fileFunction}`,
     'FMAT,2',
     'METRIC',
   ];
@@ -189,7 +191,7 @@ function drillFile(board) {
   lines.push('%', 'G90', 'G05');
   tools.forEach((d, i) => {
     lines.push(`T${i + 1}`);
-    for (const v of byDrill.get(d)) lines.push(`X${fmt(v.x)}Y${fmt(board.height - v.y)}`);
+    for (const v of byDrill.get(d)) lines.push(`X${fmt(v.x)}Y${fmt(height - v.y)}`);
   });
   lines.push('M30', '');
   return lines.join('\n');
@@ -204,6 +206,7 @@ function readme(board, name) {
     `Layers:         2 copper (${board.layers === 2 ? 'art on both sides' : 'top art, bottom via lands only'})`,
     'Thickness:      1.6 mm (suggested)',
     `Drills:         ${board.vias.length} plated holes, ${drills.map((d) => `${d} mm`).join(', ') || 'none'}`,
+    ...(board.holes?.length ? [`                ${board.holes.length} unplated mouse-bite holes, ${board.holes[0].drill} mm`] : []),
     `Components:     ${board.components.length} footprints (pads on top copper, paste on F_Paste)`,
     '',
     'Files',
@@ -216,6 +219,7 @@ function readme(board, name) {
     `  ${name}-F_Paste.gtp       top paste stencil`,
     `  ${name}-Edge_Cuts.gm1     board outline`,
     `  ${name}-PTH.drl           plated drill holes (Excellon, metric)`,
+    ...(board.holes?.length ? [`  ${name}-NPTH.drl          unplated holes: mouse bites on the tabs (Excellon, metric)`] : []),
     '',
     'Order with ENIG surface finish to get gold exposed copper.',
     '',

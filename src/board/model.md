@@ -16,6 +16,7 @@ All coordinates are in millimetres, origin at the board's top-left, Y pointing d
   tracks:  [{ layer: 'F.Cu' | 'B.Cu', width, closed, pts: [[x, y], ...], net }],
   zones:   [{ layer, polys: [outer, ...holes], net }],  // solid copper, one island each
   vias:    [{ x, y, diameter, drill, net }], // plated through: a land on both copper layers
+  holes:   [{ x, y, drill, group }],   // unplated (sheets only: mouse bites, one group per tab)
   pads:    [{ layer: 'F.Cu', ref, num, x, y, w, h, rx, dir, net }],  // SMD pads; dir = escape direction
   components: [{ ref, footprint, kind, side: 'top', x, y, rotation, body: { w, h, height }, hole }],
   maskOpenings: [                      // layer 'F.Mask' or 'B.Mask'

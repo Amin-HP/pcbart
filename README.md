@@ -56,8 +56,14 @@ histogram). Each tone gets a texture, and the texture decides which board layers
 | Bare board window | mask opening with no copper (FR4 shows) |
 
 Thresholds are found automatically (*Auto thresholds*); each tone's card sets its
-texture and, for line textures, the width in light and in dark areas. Two-layer boards are
-coming soon.
+texture and, for line textures, the width in light and in dark areas. **Shape: 0°/45°/90° only**
+(on by default) straightens the tone's shape to PCB angles; turn it off to keep the image's own
+angles, e.g. for a copper border along a slanted edge. With the shape free, **Tracks: 0°/45°/90°
+only** keeps the traces inside it at PCB angles, laid out like a snapped tone's (rings with breaks and
+vias), inside the image's shape: long runs with 45° turns, and a short jog where a run would leave the shape. For
+the cleanest octagon look on curves, keep the shape rule on; a free shape is for edges that must follow the image. Along a shaped board outline they follow the
+outline, as before. A free tone keeps all of its own pixels: a snapped neighbour gives way to it instead of bending over
+it. Two-layer boards are coming soon.
 
 **Components** come from a part list you build in the board step: pick a footprint (QFN,
 TQFP, SOIC, SOT-23, crystal, 0603/0805 resistors and capacitors) and how many, with
@@ -84,6 +90,11 @@ is metallic, everything else is mask. *Components* in the toolbar shows or hides
 Gerbers are RS-274X with X2 attributes, 4.6 mm format. Order a 2-layer, 1.6 mm board; choose
 ENIG for gold exposed copper and pick the mask colour you designed with.
 
+JLCPCB's limits (Dec 2026): traces under mask 0.10 mm wide and apart at the least (0.15 is safer), but
+**traces left bare by the mask (gold) at least 0.25 mm wide and 0.25 mm apart, ENIG only**. The status
+line warns when a setting is below these. The defaults (0.25 mm clearance, 0.25–0.45 mm traces, 0.3 mm
+via drill in a 0.6 mm pad, 0.15 mm silkscreen) pass.
+
 **Export → KiCad** downloads a KiCad 8 project (`.kicad_pcb`, `.kicad_pro`, `.kicad_dru`) to
 edit the board and run KiCad's DRC. Every piece of copper has a net (touching copper shares
 one), footprints are real footprints with pads, copper areas are zones (press **B** to fill
@@ -94,6 +105,16 @@ the open on purpose, so the project tells the DRC to ignore dangling tracks and 
 if *Components* is on, the parts) as a binary glTF file (`.glb`) at real size, for Blender,
 Windows 3D Viewer, online glTF viewers and renders. It is a picture model, not a mechanical one:
 use KiCad's STEP export for enclosure CAD.
+
+## Tones by colour
+
+Tones can come from brightness (thresholds) or from colour. With **Tones by → Colour**, each tone
+card has a colour: set it with the colour box, or press **Pick** and click the original image. Every
+pixel joins the tone with the nearest colour, so two colours that are equally bright (gold and
+teal) can get different textures. **Colour match** is how far a pixel may be from every tone's
+colour and still get art; a larger value covers more. **Auto colours** finds the image's main
+colours (leaving out a plain background) until you set one yourself; in a batch it looks at all
+panels together.
 
 ## Batch
 
@@ -113,14 +134,24 @@ The **Sheets** view in the Batch step arranges everything on boards to order. Ea
 come from the CSV (`print as is`, `print flipped`) or its name (`__x6+6flip`), and you can edit
 them on its card. Set **Prints of each sheet**, the number of copies you order of each sheet: with
 5 prints, a panel you need 6 of goes on twice. Pieces are nested by their real shape and turned in
-90° steps, with a milled gap, a frame and tabs holding them.
+90° steps. Every piece sits in its own window of the frame (milled gap, frame web, milled gap) and
+hangs from it by one 5 mm tab per side, with mouse bites: five 0.6 mm unplated holes (JLCPCB's
+guidelines) set *Bites away from piece* (0.5 mm) off its edge, so breaking can't chip the piece; file
+the small nub flat. The defaults (1.6 mm milled gap, 2 mm frame web) keep pieces close; widen them in
+the Sheets panel for a sturdier frame. **Flipped pieces** are a *mirrored copy*
+of the as-is board (the same art, mirrored; parts keep their normal footprints at the mirrored spots)
+or *generated again* from the mirrored image (new art). Each flipped piece sits beside its
+twin as its mirror image, and the preview labels every piece with its ID (⇆ marks flipped ones).
 
 **Export sheets (ZIP)** gives, per sheet, a Gerber ZIP ready to upload, a KiCad project and an SVG,
 plus `sheets.csv` listing where every piece went. Flipped pieces are generated from the mirrored
 image, so they are not exact mirrors. Pieces narrower than 2 mm can't be milled and are left out;
-the status line lists them. Tabs are solid: cut them with snips or a saw.
+the status line lists them. Copper near the mouse bites is trimmed back if they sit close enough to need it. With
+*Mouse bites on tabs* off, tabs are solid: cut them with snips or a saw.
 
-To order at JLCPCB, unzip the sheets ZIP and upload each `…-sheet-N-gerbers.zip` on its own. Check the
+To order, press **Gerber ZIP** on a sheet's card and upload that file as it is (or upload the
+`…-sheet-N-gerbers.zip` files inside the sheets ZIP). Don't upload the sheets ZIP itself: it holds other
+ZIPs, and the fab finds no Gerbers in it. Check the
 quote first: JLCPCB counts every piece that can be cut apart as a separate design and charges for
 each one, and a sheet full of different panels can have dozens.
 
