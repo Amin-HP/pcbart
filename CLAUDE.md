@@ -83,6 +83,8 @@ Key files:
 | `src/board/footprints.js` | footprint library (IPC-ish land patterns) |
 | `src/board/strokeFont.js` | single-stroke font; silkscreen text everywhere (Gerber has no fonts) |
 | `src/main.js` | UI wiring: steps, 1/2 layers and side panels, project save/open, exports, 2D/3D tabs, board side switch |
+| `src/export/cutfile.js` | an uncut sheet's cut lines as DXF (R12) and SVG, for the owner's own router |
+| `src/session.js` | the session in IndexedDB (survives reloads), base64 helpers for the batch ZIP in project files |
 
 ### UI look and layout
 
@@ -233,8 +235,38 @@ The Batch step's *Sheets* view lays pieces out on real boards for a fab (`gen/sh
   older JLCPCB article said $15.2 per design. A JLCPCB page also says customer panels may have at
   most 10 designs. With the Muqarnas counts (4 + 4, 5 prints) every piece on a sheet is its own
   design, so a 65-piece sheet is 65 designs. JLCPCB's free route for prototypes is one rectangular
-  outline with no tabs or slots (counted as one design, cut apart by hand). That "uncut sheet"
-  option was offered to the owner but isn't built.
+  outline with no tabs or slots (counted as one design, cut apart by hand): the *Cut it yourself*
+  mode below.
+- **Cut it yourself** (`cutting: 'self'`, Dec 2026, the owner's request: print without milled
+  gaps, cut elsewhere): `buildSheet` returns the plain rectangle as outline, no frame, tabs or bites,
+  and `board.cuts` = the placed pieces' outlines. Nesting uses `gap = spacing / 2, web = 0`
+  (`nestOptions` in main.js), so pieces are `spacing` apart (default 3 mm, at least the router bit).
+  The cut lines **never go to the fab**: not in the Gerbers (they would make the sheet look like many
+  designs), only in `export/cutfile.js`: `-cut.gm1` (Gerber X2 Profile of the pieces' outlines, not the
+  sheet edge, for PCB milling software: the owner's university has a PCB mill), `-cut-marks.gbr`
+  (fiducial flashes, pin-hole rings, sheet edge: a reference layer, never copper or the mill isolates
+  it), `-cut-pins.drl`, `-cut.dxf` (R12 POLYLINEs on CUT_INSIDE / CUT_OUTSIDE / SHEET, CIRCLEs on PINS /
+  FIDUCIALS, mm, Y up), `-cut.svg` and `-cut-README.txt` (mark coordinates). All share the fab
+  Gerbers' origin (bottom-left, Y up); `npm run check` compares a fiducial's flash in both, and
+  pygerber parses them. Fiducial camera recognition: LPKF CircuitPro's standard version looks for
+  1.5 mm *drilled* fiducial holes; copper-pad ("free-form") recognition is a Premium feature. on the KiCad layer `Eco1.User` (named
+  "Cut lines") and dashed in the preview. *Pin holes* (on): NPTH (`board.holes`, group `PIN…`, KiCad
+  `PCB_Art:PinHole`) in the rim corners. The DXF was read by ezdxf
+  with no errors. The README in the bundle says: router or waterjet, not a laser (FR4 fumes).
+- *Sheet name on the frame* (`sheetName`, on): the label in the top-left corner; off leaves the frame blank.
+- **Fiducials** (*Fiducials*, off by default; `board.fiducials: [{ x, y, diameter, opening }]`):
+  three rim corners by default (not the top-left, which holds the label; next to the pin holes when
+  there are some), so a camera can tell the sheet's orientation.
+- **Corner marks are settings** (`cornerMarks` in sheet.js, defaults `MARKS`): *Marks in* 3 or 4
+  corners (with 4 the sheet name starts after the top-left marks, `labelX`), *Marks from the edge*
+  (centres, 2.5 mm), *Pin hole size* (3 mm; 1.5 mm in 4 corners is what LPKF's camera takes as
+  drilled fiducials), *Fiducial size* / *mask opening* (1 / 2 mm), *Fiducial beside pin hole* (5 mm,
+  grown so the opening keeps 0.3 mm from the hole). A mark that doesn't fit the rim (pin holes keep
+  0.5 mm of board each side, fiducial copper `EDGE_CLEARANCE`) is left out and reported
+  (`board.markProblems`, the status line). Copper flash on F.Cu plus a 2 mm `circle`
+  mask opening in `maskOpenings`; in KiCad a `PCB_Art:Fiducial` footprint (smd circle pad, no net,
+  `solder_mask_margin`). `npm run check` counts them as copper of their own net (clearance and edge
+  clearance) and checks the uncut sheet (`checkUncut`).
 
 ### Tone layers
 
@@ -438,9 +470,21 @@ format 20240108 = KiCad 8). Choices that matter:
 
 ## Project files
 
-`*.pcbart.json` version 2: `{ app: 'pcb-art', version: 2, name, params, sides: { top, bottom },
-placement, view }` where each side is `{ name, params, image }` (or null) and `image` is a PNG
-data URL (≤ 2048 px). Version 1 files (one `image`, side settings inside `params`) still open.
+`*.pcbart.json` version 3: `{ app: 'pcb-art', version: 3, name, params, sides: { top, bottom },
+placement, view: { mode, layers, step }, batch }` where each side is `{ name, params, image }` (or
+null) and `image` is a PNG data URL (≤ 2048 px). `batch` (null without one) is `{ file, zip, scale,
+current, panels: { path: { asIs, flipped, placement } }, sheets, view }`: the batch ZIP **as it
+came** (base64), so a reopened batch still exports its input files byte for byte, plus what the
+user changed. `projectData()` in main.js builds it and `restoreProject()` reads it, for files and
+for the session. Version 2 (no batch) and version 1 files (one `image`, side settings inside
+`params`) still open; opening a project without a batch closes the open one (`closeBatch`).
+
+**Session** (`src/session.js`): the same object, ZIP as raw bytes, is kept in IndexedDB a second
+after every change (`scheduleSave`, called by `recordChange`, `setStep`, counts, sheet settings)
+and when the page is hidden. On start `startSession()` restores it, else loads the default sample
+(*Colour orbs*). The owner lost their work when the tab reloaded after a while (Dec 2026): the
+dev server reloads on every source change, and Chrome discards idle tabs. Nothing is stored while
+`restoring` is true, so a half-restored session never overwrites the good one.
 Projects from before the part list have `icCount`/`passiveCount` instead of `partList`;
 opening converts them with `legacyPartList`, which replays the old random picks, and
 `placeComponents` still draws one rng value per part, so those boards keep their layout. Opening ignores unknown params and fills missing
@@ -469,7 +513,8 @@ ones from `DEFAULTS`, so old projects keep opening as parameters are added.
 - [x] Tones by colour: picked or auto colours per tone (CIELAB), pick from the image
 - [x] Per-tone angles: shape 0/45/90 or free, straight tracks in a free shape (PCB-style fit), free tones keep their pixels
 - [x] JLCPCB fab limits in the warnings, 0.25 mm default widths, pours without sub-0.10 mm copper
-- [ ] An "uncut sheet" option (one rectangle, cut lines in silk) for JLCPCB's per-design fee
+- [x] Project files and the browser session keep the whole batch; Colour orbs is the default sample
+- [x] Sheets: fiducials, and an uncut sheet (one design at the fab) with a DXF/SVG cut file and pin holes
 - [ ] Open a KiCad export in real KiCad 8/9 and run its DRC (`kicad-cli pcb drc`); KiCad
       isn't installed on the owner's Mac yet
 - [ ] Upload a real Gerber ZIP to JLCPCB/PCBWay and check their viewer; order a test board

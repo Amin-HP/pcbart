@@ -107,6 +107,7 @@ export function renderSVG(fullBoard, opts) {
     if (show('copper')) {
       pcb += fills(board.zones.map((z) => z.polys), copperC);
       pcb += strokes(board.tracks, copperC) + circles(board.vias, (v) => v.diameter / 2, copperC) + rects(board.pads, copperC);
+      pcb += circles(board.fiducials, (fd) => fd.diameter / 2, copperC);
     }
     if (show('mask') && maskOpacity > 0) {
       defs.push(
@@ -143,13 +144,14 @@ export function renderSVG(fullBoard, opts) {
     } else {
       body += pcb;
     }
+    if (show('edge')) body += cutLines(board.cuts, CAD.edge);
     body += parts(board, show('parts') ? componentBody : null, interactive);
   } else {
     if (show('edge')) body += `<path d="${outlineD}" fill="none" stroke="${CAD.edge}" stroke-width="0.15"/>`;
     if (show('copper')) {
       body += `<g opacity="0.9">${fills(board.zones.map((z) => z.polys), cad.copper)}</g>`;
       body += strokes(board.tracks, cad.copper, 0.9) + circles(board.vias, (v) => v.diameter / 2, cad.copper);
-      body += `<g opacity="0.9">${rects(board.pads, cad.copper)}</g>`;
+      body += `<g opacity="0.9">${rects(board.pads, cad.copper)}${circles(board.fiducials, (fd) => fd.diameter / 2, cad.copper)}</g>`;
     }
     if (show('mask')) {
       body +=
@@ -158,6 +160,7 @@ export function renderSVG(fullBoard, opts) {
     }
     if (show('silk')) body += silk(board.silk, cad.silk);
     if (show('drill')) body += circles([...board.vias, ...(board.holes ?? [])], (v) => v.drill / 2, CAD.drill);
+    if (show('edge')) body += cutLines(board.cuts, CAD.edge);
     body += parts(board, show('parts') ? fabOutline : null, interactive);
   }
 
@@ -184,6 +187,10 @@ export function renderSVG(fullBoard, opts) {
   );
 }
 
+// An uncut sheet's cut lines (where the pieces are routed out later), dashed.
+const cutLines = (polys, color) =>
+  polys.length ? `<path d="${polysD(polys)}" fill="none" stroke="${color}" stroke-width="0.15" stroke-dasharray="0.8 0.5" pointer-events="none"/>` : '';
+
 // The parts of the board visible from one side.
 function sideView(board, side) {
   const letter = side === 'bottom' ? 'B' : 'F';
@@ -196,6 +203,8 @@ function sideView(board, side) {
     components: board.components.filter((c) => (c.side ?? 'top') === side),
     maskOpenings: board.maskOpenings.filter(on),
     silk: board.silk.filter(on),
+    fiducials: side === 'top' ? board.fiducials ?? [] : [],
+    cuts: board.cuts ?? [],
     shape: board.shapes?.[side] ?? board.shape ?? [],
     source: board.sources?.[side] ?? (side === 'top' ? board.source : null),
   };

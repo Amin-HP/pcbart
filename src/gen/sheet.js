@@ -6,6 +6,10 @@
 // tab per side, perforated with mouse bites so it snaps out cleanly; everything else around it is
 // milled away. The bites sit a little off the piece, so breaking can't chip it: the nub left
 // on the piece is filed flat.
+//
+// Or the fab doesn't cut at all (`cutting: 'self'`): the sheet is one plain rectangle with the
+// pieces' art, which a fab counts as a single design, and `cuts` holds the pieces' outlines for a
+// router or waterjet elsewhere. Pieces are then just `spacing` apart (at least the bit's width).
 import { toClip, fromClip, union, difference, offset, area, islands, pointInPolys } from '../geom/clip.js';
 import { simplifyClosedIndices } from '../geom/polyline.js';
 import { assignNets } from '../board/nets.js';
@@ -28,6 +32,14 @@ const CORNER = (30 * Math.PI) / 180; // a sharper turn of the outline ends a sid
 export const BITE = { drill: 0.6, pitch: 0.95, count: 5 };
 const MIN_FRAME = 1.2; // thinner frame slivers are milled away: they would snap off (webs between pieces are at least 1.5)
 const MIN_PIECE = 2; // narrower pieces can't be milled or held by a tab
+// Corner marks on the rim. Fiducials (JLCPCB's assembly marks): a bare copper dot (1 mm) in a
+// mask opening (2 mm), at three corners by default (three, so a camera can tell which way the
+// sheet lies; four for an LPKF mill, whose guides ask for four). Pin holes, for lining an uncut
+// sheet up on a router bed (3 mm; 1.5 mm is what LPKF's camera takes as a drilled fiducial), take
+// those corners and the fiducials move along the rail beside them. Centres sit `inset` from the
+// sheet's edges. Sizes and places are settings (`MARKS` are the defaults).
+export const MARKS = { corners: 3, inset: 2.5, pinDrill: 3, fidDiameter: 1, fidOpening: 2, fidStep: 5 };
+const PIN_EDGE = 0.5; // board left between a pin hole and an edge
 
 // Turns a board-coordinate point clockwise on screen (Y down) and moves it.
 function placer({ width: W, height: H }, rot, x, y) {
@@ -570,8 +582,79 @@ function renameNets(piece, tag) {
 
 // `placements` from planSheets → a board model (as generate() returns), plus `loose`: the
 // placements no tab could hold to the sheet. `holes` are the mouse bites (unplated).
-export function buildSheet(placements, { width: W, height: H, gap, mouseBites = true, biteOffset = 0.5 }, label = '') {
+// Corner marks in the rim: fiducials and (on an uncut sheet) pin holes. With three corners the
+// top-left one is left to the sheet's label; with four the label starts after its marks.
+// → { fiducials: [{ x, y, diameter, opening }], pins: [holes], problems: [text], labelX }
+export function cornerMarks(W, H, rim, { fiducials = false, pins = false, ...options } = {}) {
+  const m = { ...MARKS, ...options };
+  const c = m.inset;
+  const opening = Math.max(m.fidOpening, m.fidDiameter);
+  const corners = [[W - c, c, -1], [W - c, H - c, -1], [c, H - c, 1], ...(Number(m.corners) === 4 ? [[c, c, 1]] : [])];
+  const problems = [];
+  // A mark has to sit in the rim: a pin hole keeps PIN_EDGE of board on both sides, a fiducial's
+  // copper the edge clearance (a fab-cut sheet's frame window is an edge too).
+  const fits = (r, keep) => c - r >= keep - 1e-9 && c + r <= rim - keep + 1e-9;
+  let withPins = pins;
+  if (pins && !fits(m.pinDrill / 2, PIN_EDGE)) {
+    withPins = false;
+    problems.push(`no pin holes: ${m.pinDrill} mm holes ${c} mm from the edge don't fit a ${rim} mm frame`);
+  }
+  let withFids = fiducials;
+  if (fiducials && !fits(m.fidDiameter / 2, EDGE_CLEARANCE)) {
+    withFids = false;
+    problems.push(`no fiducials: ${m.fidDiameter} mm dots ${c} mm from the edge don't fit a ${rim} mm frame`);
+  }
+  // Beside a pin hole, the fiducial's opening keeps 0.3 mm of board from the hole.
+  const step = withPins ? Math.max(m.fidStep, m.pinDrill / 2 + opening / 2 + 0.3) : 0;
+  const reach = withPins || withFids ? step + Math.max(withPins ? m.pinDrill : 0, withFids ? opening : 0) / 2 : 0;
+  return {
+    fiducials: withFids ? corners.map(([x, y, dir]) => ({ x: x + dir * step, y, diameter: m.fidDiameter, opening })) : [],
+    pins: withPins ? corners.map(([x, y], k) => ({ x, y, drill: m.pinDrill, group: `PIN${k + 1}` })) : [],
+    problems,
+    labelX: corners.length === 4 && reach ? c + reach + 1 : EDGE_CLEARANCE + 2,
+  };
+}
+
+// `marks`: the corner marks' settings (MARKS' keys).
+export function buildSheet(placements, { width: W, height: H, gap, rim = 5, mouseBites = true, biteOffset = 0.5, cutting = 'fab', fiducials = false, pins = false, marks: markOptions = {} }, label = '') {
   const placed = placements.map((p, n) => placeBoard(p.item.board, p.rot, p.x, p.y, `P${n + 1}`));
+  const marks = cornerMarks(W, H, rim, { ...markOptions, fiducials, pins: cutting === 'self' && pins });
+  const fidOpenings = marks.fiducials.map((f) => ({ kind: 'circle', layer: 'F.Mask', x: f.x, y: f.y, diameter: f.opening }));
+  const rails = Math.min(...placed.map((p) => Math.min(...p.outline.flat().map((q) => q[1]))));
+  const size = Math.min(2.4, Math.max(1, rails * 0.3));
+  const labelSilk = label ? [{ kind: 'text', layer: 'F.SilkS', text: label, x: marks.labelX, y: size + 1, size }] : [];
+  // Read when the sheet is returned: clearing copper from mouse bites changes the pieces.
+  const common = () => ({
+    units: 'mm',
+    layers: 1,
+    width: W,
+    height: H,
+    offset: { x: 0, y: 0 },
+    shapes: { top: placed.flatMap((p) => p.shapes), bottom: [] },
+    nets: placed.flatMap((p) => p.nets),
+    tracks: placed.flatMap((p) => p.tracks),
+    zones: placed.flatMap((p) => p.zones),
+    vias: placed.flatMap((p) => p.vias),
+    pads: placed.flatMap((p) => p.pads),
+    components: placed.flatMap((p) => p.components),
+    silk: [...placed.flatMap((p) => p.silk), ...labelSilk],
+    fiducials: marks.fiducials,
+    markProblems: marks.problems,
+    maskOpenings: [...placed.flatMap((p) => p.maskOpenings), ...fidOpenings],
+    rules: placements[0].item.board.rules,
+    sources: { top: null, bottom: null },
+  });
+  // Uncut: one rectangle; the pieces' outlines are what the router follows.
+  if (cutting === 'self') {
+    return {
+      ...common(),
+      outline: [[[0, 0], [W, 0], [W, H], [0, H]]],
+      holes: marks.pins,
+      cuts: placed.flatMap((p) => p.outline),
+      stats: { ...sumStats(placements), tabs: 0, windows: 0 },
+      loose: [],
+    };
+  }
   const pieces = union(placed.flatMap((p) => toClip(p.outline)));
 
   // The frame: the sheet minus the milled gap around all pieces. Slivers and pockets cut off
@@ -661,27 +744,10 @@ export function buildSheet(placements, { width: W, height: H, gap, mouseBites = 
   const outline = fromClip(material);
   const loose = placements.filter((_, n) => find(n) !== find(FRAME));
 
-  const rail = Math.min(...boxes.map((b) => b[1]));
-  const size = Math.min(2.4, Math.max(1, rail * 0.3));
   return {
-    units: 'mm',
-    layers: 1,
-    width: W,
-    height: H,
-    offset: { x: 0, y: 0 },
+    ...common(),
     outline,
-    shapes: { top: placed.flatMap((p) => p.shapes), bottom: [] },
-    nets: placed.flatMap((p) => p.nets),
-    tracks: placed.flatMap((p) => p.tracks),
-    zones: placed.flatMap((p) => p.zones),
-    vias: placed.flatMap((p) => p.vias),
     holes,
-    pads: placed.flatMap((p) => p.pads),
-    components: placed.flatMap((p) => p.components),
-    maskOpenings: placed.flatMap((p) => p.maskOpenings),
-    silk: [...placed.flatMap((p) => p.silk), ...(label ? [{ kind: 'text', layer: 'F.SilkS', text: label, x: EDGE_CLEARANCE + 2, y: size + 1, size }] : [])],
-    rules,
-    sources: { top: null, bottom: null },
     stats: { ...sumStats(placements), tabs: tabs.length, windows: frameParts.length ? frameParts[0].holes.length : 0 },
     loose,
   };

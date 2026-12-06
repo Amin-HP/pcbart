@@ -770,6 +770,9 @@ input[type='number'] {
   justify-content: space-between;
   gap: 8px;
 }
+.sheet-head > b {
+  flex: 1; /* the buttons sit together on the right */
+}
 .sheet-card:hover {
   border-color: var(--line-strong);
 }

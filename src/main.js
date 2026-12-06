@@ -14,8 +14,10 @@ import { kicadFiles } from './export/kicad.js';
 import { zip } from './export/zip.js';
 import { download } from './export/download.js';
 import { readBatch, outputFiles, sheetsCsv } from './batch.js';
-import { planSheets, buildSheet, sheetUse } from './gen/sheet.js';
+import { planSheets, buildSheet, sheetUse, MARKS } from './gen/sheet.js';
 import { mirrorBoard } from './gen/mirror.js';
+import { cutFiles } from './export/cutfile.js';
+import { saveSession, loadSession, toBase64, fromBase64 } from './session.js';
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
@@ -62,8 +64,12 @@ let statsLine = '';
 let imageCount = 0; // ids for loaded images, so settingsKey() can tell images apart
 // Parts the user moved or rotated, by reference, in shape coordinates.
 let placement = {};
-// The open batch, or null: { name, entries, panels, current, scale, grays, colors, token, job }.
+// The open batch, or null: { name, file, zip, entries, panels, current, scale, grays, colors, token, job }.
 let batch = null;
+// The session is kept in the browser (session.js) a second after each change. Nothing is
+// stored while the last session is being brought back.
+let restoring = true;
+let saveTimer = 0;
 let viewer3d = null; // created on first visit to the 3D tab
 let refit3d = true;
 
@@ -287,75 +293,145 @@ for (const target of $$('.drop-target')) {
 
 // ---- project files -----------------------------------------------------
 
-function saveProject() {
-  if (!sides.top.image) return;
+// Everything a project holds: settings, images, moved parts and, with a batch open, the
+// batch's ZIP as it came (so exports still return its files byte for byte), each panel's
+// counts and moved parts, its size scale and the sheet settings. `zipAs` turns the ZIP's
+// bytes into what the store takes: base64 in a project file, raw bytes in the browser.
+function projectData(zipAs = (bytes) => bytes) {
   const sideData = (name) =>
-    sides[name].image ? { name: sides[name].name, params: sides[name].params, image: sides[name].imageUrl } : null;
-  const project = {
+    sides[name].image ? { name: sides[name].name, params: { ...sides[name].params }, image: sides[name].imageUrl } : null;
+  return {
     app: 'pcb-art',
-    version: 2,
+    version: 3,
     savedAt: new Date().toISOString(),
     name: $('#project-name').textContent,
-    params: state,
+    params: { ...state },
     sides: { top: sideData('top'), bottom: sideData('bottom') },
     placement,
-    view: { mode: view.mode, layers: view.layers },
+    view: { mode: view.mode, layers: { ...view.layers }, step: view.step },
+    batch: batch && {
+      file: batch.file,
+      zip: zipAs(batch.zip),
+      scale: batch.scale,
+      current: batch.current?.path ?? null,
+      panels: Object.fromEntries(batch.panels.map((p) => [p.path, { asIs: p.asIs, flipped: p.flipped, placement: placementOf(p) }])),
+      sheets: { ...sheetOptions },
+      view: batchView,
+    },
   };
-  download(`${projectName}.pcbart.json`, JSON.stringify(project), 'application/json');
-  setStatus(`Saved ${projectName}.pcbart.json`, false);
+}
+
+function saveProject() {
+  if (!sides.top.image) return;
+  const name = batch ? slug(batch.name) : projectName;
+  download(`${name}.pcbart.json`, JSON.stringify(projectData(toBase64)), 'application/json');
+  setStatus(`Saved ${name}.pcbart.json${batch ? ` with the batch (${batch.panels.length} panels)` : ''}`, false);
 }
 
 async function openProject(file) {
   try {
-    const project = JSON.parse(await file.text());
-    if (project.app !== 'pcb-art') throw new Error(`${file.name} is not a PCB Art project`);
-    // Version 1 files have one image and keep its settings in `params`.
-    const saved = project.sides ?? { top: { name: project.name, params: project.params, image: project.image } };
-    if (!saved.top?.image) throw new Error(`${file.name} has no image`);
-
-    // Unknown keys are ignored and missing ones fall back to defaults, so older
-    // project files keep opening as parameters are added. Projects from before the part
-    // list had random part counts; they get the list those counts made.
-    const params = { ...project.params };
-    if (!params.partList) params.partList = legacyPartList({ ...BOARD_DEFAULTS, ...params });
-    if (params.layers === 2) {
-      params.layers = 1;
-      setStatus('Two-layer boards are coming soon: this project opens with its top side only.', false);
-    }
-    for (const key of Object.keys(BOARD_DEFAULTS)) boardControls.set(key, params[key] ?? BOARD_DEFAULTS[key]);
-    for (const name of SIDES) {
-      const sideParams = { ...saved[name]?.params };
-      // Before shading, a tone's lines had one width (the board's trace width, or the
-      // silkscreen line for hatching) and thresholds were always the saved ones.
-      if (saved[name]?.params && !('wMin1' in sideParams)) {
-        for (let i = 1; i <= MAX_TONES; i++) {
-          const w = sideParams[`style${i}`] === 'silk-hatch' ? sideParams.silkWidth ?? SIDE_DEFAULTS.silkWidth : params.traceWidth ?? BOARD_DEFAULTS.traceWidth;
-          sideParams[`wMin${i}`] = sideParams[`wMax${i}`] = w;
-        }
-        sideParams.autoThresholds = false;
-      }
-      // Before each tone had its own 45° setting, one setting covered every tone.
-      if (sideParams.octilinear === false && !('snap1' in sideParams)) for (let i = 1; i <= MAX_TONES; i++) sideParams[`snap${i}`] = false;
-      // Before tracks had a setting of their own, they followed the shape.
-      for (let i = 1; i <= MAX_TONES; i++) if (sideParams[`snap${i}`] === false && !(`snapTracks${i}` in sideParams)) sideParams[`snapTracks${i}`] = false;
-      for (const key of SIDE_KEYS) sides[name].controls.set(key, sideParams[key] ?? SIDE_DEFAULTS[key]);
-    }
-    view.mode = project.view?.mode ?? 'real';
-    Object.assign(view.layers, project.view?.layers);
-    syncViewButtons();
-
-    await setImage('top', saved.top.image, saved.top.name || project.name || file.name, { stored: true, keepTones: true });
-    if (saved.bottom?.image) await setImage('bottom', saved.bottom.image, saved.bottom.name || 'bottom', { stored: true, keepTones: true });
-    else clearImage('bottom');
-    for (const name of SIDES) sides[name].ui.sample.value = '';
-    placement = project.placement ?? {};
-    view.imageSide = 'top';
-    syncSideUi();
-    clearHistory();
-    regenerate();
+    await restoreProject(JSON.parse(await file.text()), file.name);
   } catch (err) {
+    console.error(err);
     setStatus(`Could not open project: ${err.message}`, true);
   }
+}
+
+// Puts a project (a file's, or the session kept in the browser) back on screen.
+async function restoreProject(project, fileName) {
+  if (project.app !== 'pcb-art') throw new Error(`${fileName} is not a PCB Art project`);
+  // Version 1 files have one image and keep its settings in `params`.
+  const saved = project.sides ?? { top: { name: project.name, params: project.params, image: project.image } };
+  if (!saved.top?.image) throw new Error(`${fileName} has no image`);
+
+  // Unknown keys are ignored and missing ones fall back to defaults, so older
+  // project files keep opening as parameters are added. Projects from before the part
+  // list had random part counts; they get the list those counts made.
+  const params = { ...project.params };
+  if (!params.partList) params.partList = legacyPartList({ ...BOARD_DEFAULTS, ...params });
+  if (params.layers === 2) {
+    params.layers = 1;
+    setStatus('Two-layer boards are coming soon: this project opens with its top side only.', false);
+  }
+  for (const key of Object.keys(BOARD_DEFAULTS)) boardControls.set(key, params[key] ?? BOARD_DEFAULTS[key]);
+  for (const name of SIDES) {
+    const sideParams = { ...saved[name]?.params };
+    // Before shading, a tone's lines had one width (the board's trace width, or the
+    // silkscreen line for hatching) and thresholds were always the saved ones.
+    if (saved[name]?.params && !('wMin1' in sideParams)) {
+      for (let i = 1; i <= MAX_TONES; i++) {
+        const w = sideParams[`style${i}`] === 'silk-hatch' ? sideParams.silkWidth ?? SIDE_DEFAULTS.silkWidth : params.traceWidth ?? BOARD_DEFAULTS.traceWidth;
+        sideParams[`wMin${i}`] = sideParams[`wMax${i}`] = w;
+      }
+      sideParams.autoThresholds = false;
+    }
+    // Before each tone had its own 45° setting, one setting covered every tone.
+    if (sideParams.octilinear === false && !('snap1' in sideParams)) for (let i = 1; i <= MAX_TONES; i++) sideParams[`snap${i}`] = false;
+    // Before tracks had a setting of their own, they followed the shape.
+    for (let i = 1; i <= MAX_TONES; i++) if (sideParams[`snap${i}`] === false && !(`snapTracks${i}` in sideParams)) sideParams[`snapTracks${i}`] = false;
+    for (const key of SIDE_KEYS) sides[name].controls.set(key, sideParams[key] ?? SIDE_DEFAULTS[key]);
+  }
+  view.mode = project.view?.mode ?? 'real';
+  Object.assign(view.layers, project.view?.layers);
+  syncViewButtons();
+
+  // A batch brings its panels back and opens the panel that was being tuned.
+  if (project.batch) {
+    const { zip: bytes } = project.batch;
+    await loadBatch(typeof bytes === 'string' ? fromBase64(bytes) : bytes, project.batch.file, project.batch);
+  } else closeBatch();
+  if (!batch?.current) await setImage('top', saved.top.image, saved.top.name || project.name || fileName, { stored: true, keepTones: true });
+  if (saved.bottom?.image) await setImage('bottom', saved.bottom.image, saved.bottom.name || 'bottom', { stored: true, keepTones: true });
+  else clearImage('bottom');
+  for (const name of SIDES) sides[name].ui.sample.value = '';
+  if (!batch?.current) placement = project.placement ?? {};
+  view.imageSide = 'top';
+  syncSideUi();
+  clearHistory();
+  regenerate();
+  const step = project.view?.step ?? (batch ? 'batch' : view.step);
+  if (step !== 'batch' || batch) setStep(step);
+}
+
+// ---- session -----------------------------------------------------------
+
+// Kept a second after the last change, and at once when the page is hidden (the browser may
+// discard a hidden tab, and the dev server reloads it).
+function scheduleSave() {
+  if (restoring) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(storeSession, 1000);
+}
+
+function storeSession() {
+  clearTimeout(saveTimer);
+  if (restoring || !sides.top.image) return;
+  saveSession(projectData()).catch((err) => console.warn('Could not keep the session:', err));
+}
+
+addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') storeSession();
+});
+addEventListener('pagehide', storeSession);
+
+// The last session if there is one, else the default sample.
+async function startSession() {
+  try {
+    const saved = await loadSession();
+    if (saved?.app === 'pcb-art') {
+      await restoreProject(saved, 'the last session');
+      restoring = false;
+      return;
+    }
+  } catch (err) {
+    console.error(err);
+    setStatus(`Could not bring back the last session (${err.message}), starting with a sample`, true);
+  }
+  const sample = SAMPLES.orbs;
+  for (const [k, v] of Object.entries(sample.params ?? {})) sides.top.controls.set(k, v);
+  sides.top.ui.sample.value = 'orbs';
+  await setImage('top', sample.make().toDataURL(), `${sample.label} (sample)`);
+  restoring = false;
 }
 
 $('#save-project').addEventListener('click', saveProject);
@@ -446,6 +522,7 @@ function recordChange() {
   burst = setTimeout(() => (burst = 0), 600);
   committed = snapshot();
   syncButtons();
+  scheduleSave();
 }
 
 function clearHistory() {
@@ -480,6 +557,7 @@ function restore(snap) {
   committed = snap;
   if (drawChanged) draw();
   syncButtons();
+  scheduleSave();
 }
 
 function undo() {
@@ -750,6 +828,7 @@ function setStep(step) {
     draw();
   } else viewer3d?.stop();
   if (step === 'batch') refreshBatchView();
+  scheduleSave();
 }
 
 for (const b of $$('.steps button')) b.addEventListener('click', () => setStep(b.dataset.step));
@@ -1009,6 +1088,7 @@ function panelCard(panel) {
     input.value = panel[key];
     input.addEventListener('change', () => {
       panel[key] = input.value = Math.max(0, Math.round(Number(input.value) || 0));
+      scheduleSave();
     });
     field.append(label, input);
     counts.append(field);
@@ -1024,61 +1104,7 @@ function panelCard(panel) {
 async function openBatch(file) {
   if (batch?.job) return;
   try {
-    setStatus(`Reading ${file.name}…`, false);
-    const { entries, panels, csv, missing } = await readBatch(await file.arrayBuffer());
-    if (batch) {
-      batch.token++;
-      for (const p of batch.panels) URL.revokeObjectURL(p.thumbUrl);
-    }
-    // Panels decode the way setImage stores an image, so a panel's board here is the one
-    // the Board step shows. A small copy of each goes into the shared thresholds.
-    const grays = [], smalls = [];
-    let transparent = false;
-    for (const [i, panel] of panels.entries()) {
-      setStatus(`Reading ${panel.file} (${i + 1} of ${panels.length})…`, false);
-      await pause();
-      const blobUrl = URL.createObjectURL(new Blob([panel.bytes], { type: panel.file.endsWith('.png') ? 'image/png' : '' }));
-      try {
-        const image = await loadImageUrl(blobUrl, panel.file);
-        panel.url = imageToDataUrl(image);
-        const iw = image.naturalWidth, ih = image.naturalHeight;
-        panel.longest = (panel.widthMm ?? sides.top.params.artWidth) * Math.max(1, ih / iw);
-        const small = rasterize(image, 128);
-        grays.push(opaquePixels(toGray(small.imageData), small.alpha));
-        smalls.push(small);
-        transparent ||= !!small.alpha;
-      } finally {
-        URL.revokeObjectURL(blobUrl);
-      }
-    }
-    const allGrays = new Float32Array(grays.reduce((n, g) => n + g.length, 0));
-    grays.reduce((at, g) => (allGrays.set(g, at), at + g.length), 0);
-
-    batch = { name: file.name.replace(/\.zip$/i, ''), entries, panels, current: null, scale: 1, grays: allGrays, colors: colorSamples(smalls), token: 0, job: null };
-    $('#batch-name').textContent = `${file.name} · ${panels.length} image${panels.length > 1 ? 's' : ''}${csv ? ` · ${csv}` : ''}`;
-    $('#batch-grid').replaceChildren(...panels.map((p) => (p.card = panelCard(p))));
-    $('#batch-empty').hidden = true;
-    $('#batch-toolbar').hidden = false;
-    $('#batch-export').disabled = false;
-    $('#batch-sheets').replaceChildren();
-    $('#batch-panel').replaceChildren(...panels.map((p) => new Option(p.id, p.path)));
-    // The sheet has to take the biggest piece, frame and milled gap included.
-    const room = Math.ceil(Math.max(...panels.map((p) => p.longest * batch.scale)) + 2 * (sheetOptions.rim + sheetOptions.gap) + 1);
-    for (const key of ['width', 'height']) sheetControls.set(key, Math.max(200, Math.ceil(room / 10) * 10));
-    const sized = panels.some((p) => p.widthMm);
-    $('#batch-scale-row').hidden = !sized;
-    $('#batch-scale').value = 100;
-    syncScale();
-    $('#batch-note').textContent = sized
-      ? 'Panels are made at the real size in the CSV, so traces match across them. Tune one panel; every panel gets the same settings.'
-      : 'No sizes in a CSV, so every panel is as wide as the Image width setting. Tune one panel; every panel gets the same settings.';
-    if (missing.length) setStatus(`The CSV lists files that aren't in the ZIP: ${missing.join(', ')}`, true);
-
-    if (transparent) {
-      boardControls.set('outline', 'alpha');
-      boardControls.set('inset', 0);
-    }
-    await selectPanel(panels[0], { keepTones: false });
+    await loadBatch(await file.arrayBuffer(), file.name);
     clearHistory();
     setBatchView('panels');
     setStep('batch');
@@ -1086,6 +1112,96 @@ async function openBatch(file) {
     console.error(err);
     setStatus(`Could not open ${file.name}: ${err.message}`, true);
   }
+}
+
+// Reads a batch ZIP and opens its first panel. `saved` is a project's batch: its counts,
+// moved parts, size scale, sheet settings and the panel that was open come back instead
+// of the ZIP's own; the project brings the settings.
+async function loadBatch(buffer, fileName, saved = null) {
+  setStatus(`Reading ${fileName}…`, false);
+  const { entries, panels, csv, missing } = await readBatch(buffer);
+  for (const p of panels) {
+    const keep = saved?.panels?.[p.path];
+    if (keep) Object.assign(p, { asIs: keep.asIs, flipped: keep.flipped, placement: keep.placement ?? {} });
+  }
+  // Panels decode the way setImage stores an image, so a panel's board here is the one
+  // the Board step shows. A small copy of each goes into the shared thresholds.
+  const grays = [], smalls = [];
+  let transparent = false;
+  for (const [i, panel] of panels.entries()) {
+    setStatus(`Reading ${panel.file} (${i + 1} of ${panels.length})…`, false);
+    await pause();
+    const blobUrl = URL.createObjectURL(new Blob([panel.bytes], { type: panel.file.endsWith('.png') ? 'image/png' : '' }));
+    try {
+      const image = await loadImageUrl(blobUrl, panel.file);
+      panel.url = imageToDataUrl(image);
+      const iw = image.naturalWidth, ih = image.naturalHeight;
+      panel.longest = (panel.widthMm ?? sides.top.params.artWidth) * Math.max(1, ih / iw);
+      const small = rasterize(image, 128);
+      grays.push(opaquePixels(toGray(small.imageData), small.alpha));
+      smalls.push(small);
+      transparent ||= !!small.alpha;
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+  }
+  const allGrays = new Float32Array(grays.reduce((n, g) => n + g.length, 0));
+  grays.reduce((at, g) => (allGrays.set(g, at), at + g.length), 0);
+
+  const name = fileName.replace(/\.zip$/i, '');
+  closeBatch();
+  batch = { name, file: fileName, zip: buffer, entries, panels, current: null, scale: saved?.scale ?? 1, grays: allGrays, colors: colorSamples(smalls), token: 0, job: null };
+  $('#batch-name').textContent = `${fileName} · ${panels.length} image${panels.length > 1 ? 's' : ''}${csv ? ` · ${csv}` : ''}`;
+  $('#batch-grid').replaceChildren(...panels.map((p) => (p.card = panelCard(p))));
+  $('#batch-empty').hidden = true;
+  $('#batch-toolbar').hidden = false;
+  $('#batch-export').disabled = false;
+  $('#batch-sheets').replaceChildren();
+  $('#batch-panel').replaceChildren(...panels.map((p) => new Option(p.id, p.path)));
+  if (saved) {
+    for (const [key, value] of Object.entries(saved.sheets ?? {})) if (key in sheetOptions) sheetControls.set(key, value);
+  } else {
+    // The sheet has to take the biggest piece, frame and milled gap included.
+    const room = Math.ceil(Math.max(...panels.map((p) => p.longest * batch.scale)) + 2 * (sheetOptions.rim + sheetOptions.gap) + 1);
+    for (const key of ['width', 'height']) sheetControls.set(key, Math.max(200, Math.ceil(room / 10) * 10));
+  }
+  const sized = panels.some((p) => p.widthMm);
+  $('#batch-scale-row').hidden = !sized;
+  $('#batch-scale').value = Math.round(batch.scale * 100);
+  syncScale();
+  $('#batch-note').textContent = sized
+    ? 'Panels are made at the real size in the CSV, so traces match across them. Tune one panel; every panel gets the same settings.'
+    : 'No sizes in a CSV, so every panel is as wide as the Image width setting. Tune one panel; every panel gets the same settings.';
+  if (missing.length) setStatus(`The CSV lists files that aren't in the ZIP: ${missing.join(', ')}`, true);
+
+  if (saved) {
+    setBatchView(saved.view ?? 'panels');
+    const open = panels.find((p) => p.path === saved.current);
+    if (open) await selectPanel(open, { keepTones: true });
+    return;
+  }
+  if (transparent) {
+    boardControls.set('outline', 'alpha');
+    boardControls.set('inset', 0);
+  }
+  await selectPanel(panels[0], { keepTones: false });
+}
+
+// Back to single images: the Batch step is empty again.
+function closeBatch() {
+  if (!batch) return;
+  batch.token++;
+  for (const p of batch.panels) URL.revokeObjectURL(p.thumbUrl);
+  batch = null;
+  $('#batch-name').textContent = '';
+  $('#batch-grid').replaceChildren();
+  $('#batch-sheets').replaceChildren();
+  $('#batch-empty').hidden = false;
+  $('#batch-toolbar').hidden = true;
+  $('#batch-export').disabled = true;
+  $('#batch-panel').hidden = true;
+  $('#batch-scale-row').hidden = true;
+  $('#project-name').hidden = false;
 }
 
 function syncScale() {
@@ -1103,13 +1219,29 @@ $('#batch-scale').addEventListener('input', (e) => {
   if (batch.current?.widthMm) sides.top.controls.set('artWidth', widthOf(batch.current));
   markPending();
 });
-$('#batch-scale').addEventListener('change', refreshBatchView);
+$('#batch-scale').addEventListener('change', () => {
+  scheduleSave();
+  refreshBatchView();
+});
 
 // ---- sheets ------------------------------------------------------------
 
 // Laid out on demand: the Sheets view makes every board it needs (the flipped ones are
 // extra), nests them, and keeps the result until a setting or a count changes.
-const sheetOptions = { width: 200, height: 200, gap: 1.6, web: 2, rim: 5, prints: 5, trim: true, pairs: true, labels: true, flipMode: 'mirror', mouseBites: true, biteOffset: 0.5 };
+const sheetOptions = {
+  width: 200, height: 200, gap: 1.6, web: 2, rim: 5, prints: 5, trim: true, pairs: true, labels: true, flipMode: 'mirror',
+  mouseBites: true, biteOffset: 0.5, cutting: 'fab', spacing: 3, pins: true, fiducials: false, sheetName: true,
+  // Corner marks: how many corners, centres from the sheet's edge, sizes (sheet.js MARKS).
+  markCorners: String(MARKS.corners), markInset: MARKS.inset, pinDrill: MARKS.pinDrill,
+  fidDiameter: MARKS.fidDiameter, fidOpening: MARKS.fidOpening, fidStep: MARKS.fidStep,
+};
+const markOptions = (o = sheetOptions) => ({
+  corners: Number(o.markCorners), inset: o.markInset, pinDrill: o.pinDrill, fidDiameter: o.fidDiameter, fidOpening: o.fidOpening, fidStep: o.fidStep,
+});
+const cutBySelf = () => sheetOptions.cutting === 'self';
+// What the nesting keeps between pieces: milled gap + frame web + milled gap, or (uncut) the
+// router's spacing, half on each side.
+const nestOptions = () => (cutBySelf() ? { ...sheetOptions, gap: sheetOptions.spacing / 2, web: 0 } : sheetOptions);
 const sheetControls = buildControls(
   () => $('#sheet-controls'),
   [{
@@ -1127,18 +1259,47 @@ const sheetControls = buildControls(
       },
       { key: 'pairs', label: 'Keep flipped pieces beside their twin', type: 'checkbox' },
       { key: 'labels', label: 'Show piece IDs (preview only)', type: 'checkbox' },
-      { key: 'gap', label: 'Milled gap', type: 'range', min: 1.2, max: 6, step: 0.1, unit: 'mm' },
-      { key: 'web', label: 'Frame between pieces', type: 'range', min: 1.5, max: 10, step: 0.5, unit: 'mm' },
+      {
+        key: 'cutting',
+        label: 'Cutting',
+        type: 'select',
+        options: [['fab', 'Fab mills it'], ['self', 'Cut it yourself']],
+      },
+      { key: 'gap', label: 'Milled gap', type: 'range', min: 1.2, max: 6, step: 0.1, unit: 'mm', visibleIf: (s) => s.cutting !== 'self' },
+      { key: 'web', label: 'Frame between pieces', type: 'range', min: 1.5, max: 10, step: 0.5, unit: 'mm', visibleIf: (s) => s.cutting !== 'self' },
+      { key: 'spacing', label: 'Space between pieces', type: 'range', min: 1, max: 10, step: 0.5, unit: 'mm', visibleIf: (s) => s.cutting === 'self' },
       { key: 'rim', label: 'Frame around the sheet', type: 'range', min: 3, max: 20, step: 1, unit: 'mm' },
-      { key: 'mouseBites', label: 'Mouse bites on tabs', type: 'checkbox' },
-      { key: 'biteOffset', label: 'Bites away from piece', type: 'range', min: 0, max: 1.5, step: 0.1, unit: 'mm', visibleIf: (s) => s.mouseBites },
-      { type: 'note', text: 'Each piece sits in its own frame window, held by one 5 mm tab per side. Mouse bites: five 0.6 mm unplated holes per tab, set off the piece so breaking can’t chip it; file the small nub flat. JLCPCB recommends a 1.6–2 mm milled gap.' },
+      { key: 'mouseBites', label: 'Mouse bites on tabs', type: 'checkbox', visibleIf: (s) => s.cutting !== 'self' },
+      { key: 'biteOffset', label: 'Bites away from piece', type: 'range', min: 0, max: 1.5, step: 0.1, unit: 'mm', visibleIf: (s) => s.cutting !== 'self' && s.mouseBites },
+      { key: 'pins', label: 'Pin holes in the corners', type: 'checkbox', visibleIf: (s) => s.cutting === 'self' },
+      { key: 'pinDrill', label: 'Pin hole size', type: 'range', min: 1, max: 6, step: 0.1, unit: 'mm', visibleIf: (s) => s.cutting === 'self' && s.pins },
+      { key: 'fiducials', label: 'Fiducials', type: 'checkbox' },
+      { key: 'fidDiameter', label: 'Fiducial size', type: 'range', min: 0.5, max: 3, step: 0.1, unit: 'mm', visibleIf: (s) => s.fiducials },
+      { key: 'fidOpening', label: 'Fiducial mask opening', type: 'range', min: 1, max: 6, step: 0.1, unit: 'mm', visibleIf: (s) => s.fiducials },
+      {
+        key: 'markCorners',
+        label: 'Marks in',
+        type: 'select',
+        options: [['3', '3 corners'], ['4', '4 corners']],
+        visibleIf: (s) => s.fiducials || (s.cutting === 'self' && s.pins),
+      },
+      { key: 'markInset', label: 'Marks from the edge', type: 'range', min: 1, max: 10, step: 0.1, unit: 'mm', visibleIf: (s) => s.fiducials || (s.cutting === 'self' && s.pins) },
+      { key: 'fidStep', label: 'Fiducial beside pin hole', type: 'range', min: 2, max: 20, step: 0.5, unit: 'mm', visibleIf: (s) => s.fiducials && s.cutting === 'self' && s.pins },
+      { key: 'sheetName', label: 'Sheet name on the frame', type: 'checkbox' },
+      { type: 'note', visibleIf: (s) => s.cutting !== 'self', text: 'Each piece sits in its own frame window, held by one 5 mm tab per side. Mouse bites: five 0.6 mm unplated holes per tab, set off the piece so breaking can’t chip it; file the small nub flat. JLCPCB recommends a 1.6–2 mm milled gap.' },
+      { type: 'note', visibleIf: (s) => s.cutting === 'self', text: 'The fab makes one plain rectangle (one design); you route the pieces out from the cut file (Gerber outline for PCB mills, DXF for routers). Space between pieces: at least your bit’s width. For an LPKF mill’s camera, 1.5 mm pin holes in 4 corners work as drilled fiducials. Cut FR4 with a router or waterjet, not a laser, and keep its dust out of your lungs.' },
+      { type: 'note', visibleIf: (s) => s.fiducials || (s.cutting === 'self' && s.pins), text: 'Marks sit on the frame, their centres “Marks from the edge” in from both sides; with 3 corners the top-left one keeps the sheet name. Fiducials are bare copper dots in mask openings, for a camera to line the sheet up.' },
     ],
   }],
   sheetOptions,
   () => {},
 );
-for (const input of $$('#sheet-controls input')) input.addEventListener('change', () => refreshBatchView());
+for (const input of $$('#sheet-controls input, #sheet-controls select')) {
+  input.addEventListener('change', () => {
+    scheduleSave();
+    refreshBatchView();
+  });
+}
 
 let batchView = 'panels';
 
@@ -1150,6 +1311,7 @@ function setBatchView(name) {
   $('#sheet-controls').hidden = name !== 'sheets';
   $('#batch-summary').textContent = '';
   $('#batch-export').textContent = exportLabel();
+  scheduleSave();
 }
 const exportLabel = () => (batchView === 'sheets' ? 'Export sheets (ZIP)' : 'Export all as 3D (ZIP)');
 
@@ -1187,20 +1349,25 @@ async function makeSheets(token) {
   // A panel's flipped version is its as-is version's twin.
   for (const item of items) if (!item.flipped) item.twin = items.find((o) => o.flipped && o.panel === item.panel);
   const { labels: _labels, ...layout } = sheetOptions; // labels only change the preview
+  if (cutBySelf()) Object.assign(layout, { gap: null, web: null, mouseBites: null, biteOffset: null });
+  else Object.assign(layout, { spacing: null, pins: null });
   const key = JSON.stringify([items.map((i) => [i.key, i.need, i.boardKey]), layout]);
   if (batch.sheets?.key === key) return batch.sheets;
   setStatus('Arranging pieces on sheets…', false);
   await pause();
   if (token !== batch.token) return null;
-  const plan = planSheets(items, sheetOptions);
+  const plan = planSheets(items, nestOptions());
   const sheets = [];
   for (const [s, { placements, width, height }] of plan.sheets.entries()) {
     setStatus(`Building sheet ${s + 1} of ${plan.sheets.length}…`, false);
     await pause();
     if (token !== batch.token) return null;
-    const label = `${batch.name} sheet ${s + 1} of ${plan.sheets.length}`;
+    // The name in the top-left corner of the frame (silkscreen); some want a blank frame.
+    const label = sheetOptions.sheetName ? `${batch.name} sheet ${s + 1} of ${plan.sheets.length}` : '';
     const size = { width, height };
-    sheets.push({ placements, ...size, board: buildSheet(placements, { ...size, gap: sheetOptions.gap, mouseBites: sheetOptions.mouseBites, biteOffset: sheetOptions.biteOffset }, label), use: sheetUse(placements, size) });
+    const { gap, rim, mouseBites, biteOffset, cutting, pins, fiducials } = nestOptions();
+    const board = buildSheet(placements, { ...size, gap, rim, mouseBites, biteOffset, cutting, pins, fiducials, marks: markOptions() }, label);
+    sheets.push({ placements, ...size, board, use: sheetUse(placements, size) });
   }
   const options = { ...sheetOptions };
   const need = items.reduce((sum, i) => (plan.thin.includes(i) ? sum : sum + i.need), 0);
@@ -1250,6 +1417,7 @@ async function refreshSheets() {
     out.unfit.length && `too big for this sheet: ${out.unfit.map(itemName).join(', ')}`,
     out.thin.length && `too thin to mill, left out: ${out.thin.map(itemName).join(', ')}`,
     loose && `${loose} piece${loose > 1 ? 's' : ''} without a tab`,
+    ...new Set(out.sheets.flatMap((s) => s.board.markProblems ?? [])),
   ].filter(Boolean);
   setStatus(problems.length ? `⚠ ${problems.join(' · ')}` : `${summary}`, problems.length > 0);
 }
@@ -1295,6 +1463,20 @@ function sheetCard(sheet, s, out) {
   const head = document.createElement('div');
   head.className = 'sheet-head';
   head.append(title, gerbers);
+  // An uncut sheet's cut lines, for the router: never part of what the fab gets.
+  if (sheet.board.cuts) {
+    const cut = document.createElement('button');
+    cut.type = 'button';
+    cut.className = 'btn small';
+    cut.textContent = 'Cut file';
+    cut.title = 'The pieces’ outlines as Gerber (PCB mills), DXF (CNC routers) and SVG, plus alignment marks';
+    cut.addEventListener('click', () => {
+      const name = sheetFileName(s);
+      download(`${name}-cut.zip`, zip(cutFiles(sheet.board, name)), 'application/zip');
+      setStatus(`Downloaded ${name}-cut.zip · for your router, not for the fab`, false);
+    });
+    head.append(cut);
+  }
   card.append(img, head, info);
   return card;
 }
@@ -1302,7 +1484,7 @@ function sheetCard(sheet, s, out) {
 const sheetFileName = (s) => `${slug(batch.name)}-sheet-${s + 1}`;
 
 // The bundle holds ZIPs, which fabs can't read; this says what to upload.
-const SHEETS_README = (count, prints) => `PCB Art sheets
+const SHEETS_README = (count, prints, options) => `PCB Art sheets
 
 ${count} sheet${count === 1 ? '' : 's'}, each to be ordered ${prints} time${prints === 1 ? '' : 's'}.
 
@@ -1312,16 +1494,34 @@ Don't upload this ZIP: it holds other ZIPs, and a fab looks for Gerber files at 
   *-gerbers.zip   Gerber + drill files of one sheet, ready to upload
   *-kicad.zip     the same sheet as a KiCad project, to edit or check
   *.svg           a drawing of the sheet
-  sheets.csv      every piece: which sheet, where, turned how, flipped or not
+${options.cutting === 'self' ? `  *-cut.gm1       where to cut the pieces out, as a Gerber outline for PCB milling software
+                  (also *-cut.dxf for CNC routers, *-cut.svg, and alignment marks; see *-cut-README.txt)
+` : ''}  sheets.csv      every piece: which sheet, where, turned how, flipped or not
 
-Each piece sits in its own window of the frame and hangs from it by one 5 mm tab per side.
+${options.cutting === 'self' ? `The sheets are NOT cut by the fab: each is one plain rectangle with the pieces' art on it,
+which a fab counts as a single design. Cut the pieces out yourself from the -cut.gm1 (Gerber) or
+-cut.dxf file. The DXF layers:
+  CUT_INSIDE    cut-outs inside pieces: cut these first, while the piece is still held
+  CUT_OUTSIDE   each piece's outer edge: put the tool outside the line
+  SHEET         the board's edge
+  PINS          ${options.pins ? `${options.pinDrill} mm unplated holes in ${options.markCorners} corners, to pin the sheet to the bed` : 'none on these sheets'}
+  FIDUCIALS     ${options.fiducials ? 'the copper marks, for a camera' : 'none on these sheets'}
+(Each sheet's -cut-README.txt lists the exact positions.)
+Units are mm, origin at the sheet's bottom-left corner (DXF R12). Pieces are ${options.spacing} mm apart,
+so the bit must be ${options.spacing} mm or thinner. Copper stays 0.3 mm inside every cut line.
+Use a router or waterjet, not a laser (FR4 chars and gives off toxic fumes), and wear a mask:
+glass-fibre dust is bad for the lungs.
+` : `Each piece sits in its own window of the frame and hangs from it by one 5 mm tab per side.
 The tabs have mouse bites: five 0.6 mm unplated holes (the -NPTH.drl file), set a little off
 the piece so breaking can't chip its edge. Bend each tab to break it, then file the small nub
 left on the piece flat.
 
 Fabs often charge per separate design on a board, and count every piece that can be cut out
 as one. Their engineers may also move mouse bites. Check the quote and review before you order.
-`;
+`}${options.fiducials ? `
+Fiducials: ${options.fidDiameter} mm bare copper dots in ${Math.max(options.fidOpening, options.fidDiameter)} mm mask openings on the frame, in ${options.markCorners}
+corners ${options.markInset} mm from the edges, for machines that line the sheet up with a camera.
+` : ''}`;
 
 // One ZIP per sheet, ready to upload to a fab, its KiCad project and drawing, and a list of
 // what went where. It's a separate download from the 3D ZIP: this one is for the fab.
@@ -1338,9 +1538,10 @@ async function exportSheets(job) {
     const sheetName = sheetFileName(s);
     files[`${sheetName}-gerbers.zip`] = zip(fabricationFiles(board, sheetName));
     files[`${sheetName}-kicad.zip`] = zip(kicadFiles(board, sheetName));
+    if (board.cuts) Object.assign(files, cutFiles(board, sheetName));
     files[`${sheetName}.svg`] = renderSVG(board, { mode: 'real', layers: { ...view.layers, source: false, shape: false }, finish: state.finish, maskColor: state.maskColor, forExport: true, side: 'top', mirror: false });
   }
-  files['README.txt'] = SHEETS_README(out.sheets.length, out.options.prints);
+  files['README.txt'] = SHEETS_README(out.sheets.length, out.options.prints, out.options);
   files['sheets.csv'] = sheetsCsv(out.sheets, out.options.prints);
   const result = zip(files);
   download(`${name}-sheets.zip`, result, 'application/zip');
@@ -1412,5 +1613,4 @@ $('#batch-export').addEventListener('click', async () => {
 
 syncSideUi();
 buildChips();
-sides.top.ui.sample.value = 'cat';
-setImage('top', SAMPLES.cat.make().toDataURL(), 'Cat (sample)');
+startSession();

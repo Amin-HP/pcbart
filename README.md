@@ -155,6 +155,20 @@ ZIPs, and the fab finds no Gerbers in it. Check the
 quote first: JLCPCB counts every piece that can be cut apart as a separate design and charges for
 each one, and a sheet full of different panels can have dozens.
 
+To avoid that fee, set **Cutting** to *Cut it yourself*: the fab gets one plain rectangle with all
+the art (one design), and each sheet card gets a **Cut file** button: the pieces' outlines as DXF
+and SVG for your own CNC router or waterjet (not a laser: FR4 chars and gives off toxic fumes).
+Pieces sit *Space between pieces* apart (at least your bit's width), and three 3 mm pin holes in
+the corners help line the sheet up on the bed. **Fiducials** adds 1 mm copper marks in 2 mm
+mask openings on the frame, for machines that align the sheet with a camera. Their size, the pin
+holes' size, how far from the edge they sit and whether they take 3 or 4 corners are settings (for
+an LPKF mill, 1.5 mm pin holes in 4 corners serve as its drilled fiducials). The cut file comes as a
+Gerber outline (`-cut.gm1`, for PCB milling software) with an alignment-marks layer, a pin drill
+file, DXF and SVG, all in the fab Gerbers' coordinates. *Sheet name on the frame* can be turned off.
+
+**Save project** keeps the whole batch (its ZIP, counts, moved parts and sheet settings), and the
+app keeps your session in the browser, so a reload brings everything back.
+
 ## How it works
 
 ```

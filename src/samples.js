@@ -160,6 +160,6 @@ export const SAMPLES = {
   orbs: {
     label: 'Colour orbs',
     make: orbs,
-    params: { tones: 2, autoThresholds: true, style1: 'traces', wMin1: 0.15, wMax1: 0.65, style2: 'silk-stipple' },
+    params: { tones: 2, autoThresholds: true, style1: 'traces', wMin1: 0.25, wMax1: 0.65, style2: 'silk-stipple' },
   },
 };

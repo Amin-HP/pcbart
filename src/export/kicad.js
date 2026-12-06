@@ -57,7 +57,7 @@ const LAYERS = [
   [36, 'B.SilkS', 'user', 'B.Silkscreen'], [37, 'F.SilkS', 'user', 'F.Silkscreen'],
   [38, 'B.Mask', 'user'], [39, 'F.Mask', 'user'],
   [40, 'Dwgs.User', 'user', 'User.Drawings'], [41, 'Cmts.User', 'user', 'User.Comments'],
-  [42, 'Eco1.User', 'user', 'User.Eco1'], [43, 'Eco2.User', 'user', 'User.Eco2'],
+  [42, 'Eco1.User', 'user', 'Cut lines'], [43, 'Eco2.User', 'user', 'User.Eco2'],
   [44, 'Edge.Cuts', 'user'], [45, 'Margin', 'user'],
   [46, 'B.CrtYd', 'user', 'B.Courtyard'], [47, 'F.CrtYd', 'user', 'F.Courtyard'],
   [48, 'B.Fab', 'user'], [49, 'F.Fab', 'user'],
@@ -125,8 +125,9 @@ export function kicadPcb(board) {
     out.push(...lines.map((l) => `\t${l}`));
   }
 
-  // Mouse bites (sheets): KiCad has unplated holes only in footprints, so each tab's row of
-  // holes is one footprint of np_thru_hole pads, kept out of the BOM and placement files.
+  // Mouse bites and pin holes (sheets): KiCad has unplated holes only in footprints, so each
+  // tab's row of holes (or each pin hole) is one footprint of np_thru_hole pads, kept out of
+  // the BOM and placement files.
   const bites = new Map();
   for (const h of board.holes ?? []) {
     if (!bites.has(h.group)) bites.set(h.group, []);
@@ -135,18 +136,42 @@ export function kicadPcb(board) {
   for (const [group, holes] of bites) {
     const [cx, cy] = [holes.reduce((s, h) => s + h.x, 0) / holes.length, holes.reduce((s, h) => s + h.y, 0) / holes.length];
     const local = ([x, y]) => `${num(x - cx)} ${num(y - cy)}`;
+    const kind = group.startsWith('PIN') ? 'PinHole' : 'MouseBite';
     const lines = [
-      '(footprint "PCB_Art:MouseBite"',
+      `(footprint "PCB_Art:${kind}"`,
       '\t(layer "F.Cu")',
       `\t${id()}`,
       `\t(at ${xy([cx, cy])})`,
       `\t(property "Reference" ${str(group)} (at 0 -1.5) (layer "F.Fab") (hide yes) ${id()} (effects (font (size 0.8 0.8) (thickness 0.12))))`,
-      `\t(property "Value" "MouseBite" (at 0 1.5) (layer "F.Fab") (hide yes) ${id()} (effects (font (size 0.8 0.8) (thickness 0.12))))`,
+      `\t(property "Value" "${kind}" (at 0 1.5) (layer "F.Fab") (hide yes) ${id()} (effects (font (size 0.8 0.8) (thickness 0.12))))`,
       '\t(attr exclude_from_pos_files exclude_from_bom)',
       ...holes.map((h) => `\t(pad "" np_thru_hole circle (at ${local([h.x, h.y])}) (size ${num(h.drill)} ${num(h.drill)}) (drill ${num(h.drill)}) (layers "*.Cu" "*.Mask") ${id()})`),
       ')',
     ];
     out.push(...lines.map((l) => `\t${l}`));
+  }
+
+  // Fiducials (sheets): KiCad's usual kind, a copper dot whose pad opens the mask wider.
+  for (const [k, fd] of (board.fiducials ?? []).entries()) {
+    const lines = [
+      '(footprint "PCB_Art:Fiducial"',
+      '\t(layer "F.Cu")',
+      `\t${id()}`,
+      `\t(at ${xy([fd.x, fd.y])})`,
+      `\t(property "Reference" "FID${k + 1}" (at 0 -1.8) (layer "F.Fab") (hide yes) ${id()} (effects (font (size 0.8 0.8) (thickness 0.12))))`,
+      `\t(property "Value" "Fiducial" (at 0 1.8) (layer "F.Fab") (hide yes) ${id()} (effects (font (size 0.8 0.8) (thickness 0.12))))`,
+      '\t(attr smd exclude_from_bom)',
+      `\t(pad "1" smd circle (at 0 0) (size ${num(fd.diameter)} ${num(fd.diameter)}) (layers "F.Cu" "F.Mask") (solder_mask_margin ${num((fd.opening - fd.diameter) / 2)}) ${id()})`,
+      ')',
+    ];
+    out.push(...lines.map((l) => `\t${l}`));
+  }
+
+  // Cut lines of an uncut sheet, on a user layer: drawn for reference, never milled.
+  for (const poly of board.cuts ?? []) {
+    for (let i = 0; i < poly.length; i++) {
+      add(`(gr_line (start ${xy(poly[i])}) (end ${xy(poly[(i + 1) % poly.length])}) ${stroke(0.1)} (layer "Eco1.User") ${id()})`);
+    }
   }
 
   // Board outline.

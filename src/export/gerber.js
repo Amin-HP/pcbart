@@ -19,6 +19,7 @@ export function fabricationFiles(board, name = 'pcb-art') {
     for (const t of board.tracks.filter(on(side))) g.polyline(t.pts, t.closed, t.width);
     for (const v of board.vias) g.flashCircle(v.x, v.y, v.diameter);
     for (const pd of board.pads.filter(on(side))) g.roundRect(pd);
+    if (side === 'F') for (const fd of board.fiducials ?? []) g.flashCircle(fd.x, fd.y, fd.diameter);
     return g;
   };
 
@@ -66,7 +67,7 @@ export function fabricationFiles(board, name = 'pcb-art') {
   };
 }
 
-class GerberLayer {
+export class GerberLayer {
   constructor(fileFunction, polarity, boardHeight) {
     this.H = boardHeight;
     this.header = [
@@ -170,7 +171,7 @@ class GerberLayer {
 }
 
 // Excellon drill file for `holes` ({ x, y, drill }): vias (plated) or mouse bites (unplated).
-function drillFile(holes, height, fileFunction) {
+export function drillFile(holes, height, fileFunction) {
   const byDrill = new Map();
   for (const v of holes) {
     const k = v.drill.toFixed(3);
@@ -197,6 +198,15 @@ function drillFile(holes, height, fileFunction) {
   return lines.join('\n');
 }
 
+// Unplated holes by kind: mouse bites on tabs (groups MB…) and pin holes for an uncut sheet (PIN…).
+function holeKinds(holes = [], short = false) {
+  const bites = holes.filter((h) => !h.group?.startsWith('PIN')), pins = holes.filter((h) => h.group?.startsWith('PIN'));
+  return [
+    ...(bites.length ? [short ? 'mouse bites on the tabs' : `${bites.length} unplated mouse-bite holes, ${bites[0].drill} mm`] : []),
+    ...(pins.length ? [short ? 'pin holes in the corners' : `${pins.length} unplated pin holes in the corners, ${pins[0].drill} mm`] : []),
+  ];
+}
+
 function readme(board, name) {
   const drills = [...new Set(board.vias.map((v) => v.drill))].sort();
   return [
@@ -206,8 +216,9 @@ function readme(board, name) {
     `Layers:         2 copper (${board.layers === 2 ? 'art on both sides' : 'top art, bottom via lands only'})`,
     'Thickness:      1.6 mm (suggested)',
     `Drills:         ${board.vias.length} plated holes, ${drills.map((d) => `${d} mm`).join(', ') || 'none'}`,
-    ...(board.holes?.length ? [`                ${board.holes.length} unplated mouse-bite holes, ${board.holes[0].drill} mm`] : []),
+    ...holeKinds(board.holes).map((h) => `                ${h}`),
     `Components:     ${board.components.length} footprints (pads on top copper, paste on F_Paste)`,
+    ...(board.fiducials?.length ? [`Fiducials:      ${board.fiducials.length} on the frame, ${board.fiducials[0].diameter} mm copper in a ${board.fiducials[0].opening} mm mask opening`] : []),
     '',
     'Files',
     `  ${name}-F_Cu.gtl          top copper`,
@@ -219,7 +230,7 @@ function readme(board, name) {
     `  ${name}-F_Paste.gtp       top paste stencil`,
     `  ${name}-Edge_Cuts.gm1     board outline`,
     `  ${name}-PTH.drl           plated drill holes (Excellon, metric)`,
-    ...(board.holes?.length ? [`  ${name}-NPTH.drl          unplated holes: mouse bites on the tabs (Excellon, metric)`] : []),
+    ...(board.holes?.length ? [`  ${name}-NPTH.drl          unplated holes: ${holeKinds(board.holes, true).join(', ')} (Excellon, metric)`] : []),
     '',
     'Order with ENIG surface finish to get gold exposed copper.',
     '',
