@@ -168,9 +168,9 @@ export function kicadPcb(board) {
   }
 
   // Cut lines of an uncut sheet, on a user layer: drawn for reference, never milled.
-  for (const poly of board.cuts ?? []) {
-    for (let i = 0; i < poly.length; i++) {
-      add(`(gr_line (start ${xy(poly[i])}) (end ${xy(poly[(i + 1) % poly.length])}) ${stroke(0.1)} (layer "Eco1.User") ${id()})`);
+  for (const { pts, closed } of board.cutLines ?? []) {
+    for (let i = 0; i < (closed ? pts.length : pts.length - 1); i++) {
+      add(`(gr_line (start ${xy(pts[i])}) (end ${xy(pts[(i + 1) % pts.length])}) ${stroke(0.1)} (layer "Eco1.User") ${id()})`);
     }
   }
 

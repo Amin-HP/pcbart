@@ -9,8 +9,13 @@
 //
 // Or the fab doesn't cut at all (`cutting: 'self'`): the sheet is one plain rectangle with the
 // pieces' art, which a fab counts as a single design, and `cuts` holds the pieces' outlines for a
-// router or waterjet elsewhere. Pieces are then just `spacing` apart (at least the bit's width).
-import { toClip, fromClip, union, difference, offset, area, islands, pointInPolys } from '../geom/clip.js';
+// router or waterjet elsewhere. Without mouse bites pieces are just `spacing` apart (at least the
+// bit's width) and the router cuts them free. With mouse bites the layout is the milled one
+// (`gap` is then the router bit): the fab drills the bites, and the cut lines (`cutLines`, and
+// `route` for the bit's centre) stop at the tabs, so the pieces stay in the sheet until snapped out.
+//
+// Tabs: one per side, or (`tabs: 'half'`) half the sides, spread round the piece.
+import { toClip, fromClip, union, difference, offset, offsetLines, area, islands, pointInPolys } from '../geom/clip.js';
 import { simplifyClosedIndices } from '../geom/polyline.js';
 import { assignNets } from '../board/nets.js';
 import { repairClearance } from './repair.js';
@@ -23,13 +28,12 @@ const ROTATIONS = [0, 90, 180, 270];
 // break is flush with the edge. Here they sit `biteOffset` outside the piece instead (JLCPCB's other
 // position is the middle of the gap), so the break leaves a nub to file off rather than a chipped
 // edge.
-const TAB_WIDTH = 5;
 const NARROW_TAB = 1.5; // last resort for a piece with no room for a full tab
 const MAX_TAB = 10; // longest tab, mm
 const TAB_EVERY = 55; // a side longer than this gets one more tab per 55 mm
-const MIN_SIDE = TAB_WIDTH + 2; // shorter sides (with their corners) get no tab of their own
 const CORNER = (30 * Math.PI) / 180; // a sharper turn of the outline ends a side
-export const BITE = { drill: 0.6, pitch: 0.95, count: 5 };
+// Tab and mouse-bite defaults (settings): tab width, holes per tab, hole size, board between holes.
+export const BITE = { width: 5, count: 5, drill: 0.6, web: 0.35 };
 const MIN_FRAME = 1.2; // thinner frame slivers are milled away: they would snap off (webs between pieces are at least 1.5)
 const MIN_PIECE = 2; // narrower pieces can't be milled or held by a tab
 // Corner marks on the rim. Fiducials (JLCPCB's assembly marks): a bare copper dot (1 mm) in a
@@ -40,6 +44,17 @@ const MIN_PIECE = 2; // narrower pieces can't be milled or held by a tab
 // sheet's edges. Sizes and places are settings (`MARKS` are the defaults).
 export const MARKS = { corners: 3, inset: 2.5, pinDrill: 3, fidDiameter: 1, fidOpening: 2, fidStep: 5 };
 const PIN_EDGE = 0.5; // board left between a pin hole and an edge
+
+// A sheet's tab sizes from the settings. Holes that don't fit across the tab are left off, and
+// said so. Sides shorter than the tab + 2 mm (with their corners) get no tab of their own.
+export function tabSizes(options = {}) {
+  const t = { ...BITE, ...options };
+  const pitch = t.drill + t.web;
+  const fit = Math.max(1, Math.floor((t.width - t.drill) / pitch + 1e-9) + 1);
+  const count = Math.max(1, Math.min(Math.round(t.count), fit));
+  const problems = count < t.count ? [`only ${count} mouse-bite holes of ${t.drill} mm fit a ${t.width} mm tab`] : [];
+  return { width: t.width, half: t.width / 2, minSide: t.width + 2, drill: t.drill, pitch, count, problems };
+}
 
 // Turns a board-coordinate point clockwise on screen (Y down) and moves it.
 function placer({ width: W, height: H }, rot, x, y) {
@@ -161,22 +176,24 @@ class Occupancy {
   }
 }
 
-// items: [{ key, board, need, twin? }], options: { width, height, gap, web, rim, prints, trim,
+// items: [{ key, board, need, twin? }], options: { width, height, gap, web, rimX, rimY, prints, trim,
 // pairs } in mm. → { sheets: [{ placements: [{ item, rot, x, y }], width, height }], unfit, thin,
 // pieces }. Pieces are at least `2 gap + web` apart (a frame web between two milled gaps), and
-// `rim + gap` from the sheet's edge, which leaves the frame `rim` wide. `trim` cuts each sheet
+// `rimX + gap` from the sheet's left and right edges, `rimY + gap` from its top and bottom, which
+// leaves the frame `rimX` wide at the sides and `rimY` at the top and bottom (`rim` sets both). `trim` cuts each sheet
 // down to its pieces. With `pairs`, an item and its
 // `twin` (its flipped version) are placed together as mirror images as often as both need.
 // `unfit` lists items too big for the sheet, `thin` those too narrow for a fab to mill.
-export function planSheets(allItems, { width, height, gap, web = 0, rim, prints, trim = false, pairs = false }) {
+export function planSheets(allItems, { width, height, gap, web = 0, rim = 5, rimX = rim, rimY = rim, prints, trim = false, pairs = false }) {
   const tooThin = (item) => Math.min(item.board.width, item.board.height) < MIN_PIECE;
   const thin = allItems.filter(tooThin);
   const items = allItems.filter((item) => !tooThin(item));
   const cell = Math.max(0.5, Math.max(width, height) / 400);
   const space = 2 * gap + web;
   const grow = space / 2;
-  const inset = rim + gap - grow; // the grid starts here: boards may grow into the milled gap
-  const nx = Math.floor((width - 2 * inset) / cell), ny = Math.floor((height - 2 * inset) / cell);
+  // The grid starts here: boards may grow into the milled gap.
+  const insetX = rimX + gap - grow, insetY = rimY + gap - grow;
+  const nx = Math.floor((width - 2 * insetX) / cell), ny = Math.floor((height - 2 * insetY) / cell);
   const copiesOf = (item) => Math.ceil(item.need / Math.max(1, prints));
   // Units to place: pairs of twins first (as many as both need), then what is left singly.
   const units = [];
@@ -223,7 +240,7 @@ export function planSheets(allItems, { width, height, gap, web = 0, rim, prints,
         sheet.right = Math.max(sheet.right, best.at.i + best.fp.c1);
         sheet.bottom = Math.max(sheet.bottom, best.at.j + best.fp.r1);
         for (const { item, rot, dx, dy } of best.fp.parts) {
-          sheet.placements.push({ item, rot, x: inset + best.at.i * cell + dx, y: inset + best.at.j * cell + dy });
+          sheet.placements.push({ item, rot, x: insetX + best.at.i * cell + dx, y: insetY + best.at.j * cell + dy });
           pieces++;
         }
         done = true;
@@ -236,10 +253,9 @@ export function planSheets(allItems, { width, height, gap, web = 0, rim, prints,
       }
     }
   }
-  const edge = rim + gap;
   const size = (placements, axis) => {
     const far = placements.map((p) => (axis === 0 ? p.x : p.y) + turned(p.item.board, p.rot)[axis]);
-    return Math.ceil(Math.max(...far) + edge);
+    return Math.ceil(Math.max(...far) + (axis === 0 ? rimX : rimY) + gap);
   };
   return {
     sheets: sheets.map(({ placements }) => ({
@@ -367,13 +383,20 @@ function spotAt(side, d, solid, half, want) {
 
 // One tab in the middle of each side long enough for one (one per TAB_EVERY mm on long sides),
 // slid along the side when the middle is blocked. Only tabs to the frame: pieces never hang
-// from each other. `clear(spot)` vetoes spots too near a part.
-function sideTabs(outer, solid, clear) {
-  const half = TAB_WIDTH / 2;
-  const out = [];
+// from each other. `clear(spot)` vetoes spots too near a part. With `mode` 'half' only half the
+// sides (rounded down, at least one) keep theirs: the longest side's, then each time the side
+// furthest from those already chosen, so a rectangle hangs by two opposite sides and a
+// triangle by its longest. → { spots, want: how many tabs the piece should have at least }
+function sideTabs(outer, solid, clear, mode, tab) {
+  const half = tab.half;
+  const found = [];
+  let sides = 0;
   for (const pts of sidesOf(outer)) {
     const side = along(pts);
-    if (side.length < MIN_SIDE) continue;
+    if (side.length < tab.minSide) continue;
+    sides++;
+    const out = [];
+    found.push({ length: side.length, spots: out });
     const n = Math.ceil(side.length / TAB_EVERY);
     const share = side.length / n;
     for (let k = 0; k < n; k++) {
@@ -390,16 +413,27 @@ function sideTabs(outer, solid, clear) {
       }
     }
   }
-  return out;
+  const held = found.filter((f) => f.spots.length);
+  if (mode !== 'half') return { spots: held.flatMap((f) => f.spots), want: 2 };
+  const want = Math.max(1, Math.floor(sides / 2));
+  const left = held.sort((a, b) => b.length - a.length);
+  const chosen = [];
+  const dist = (f) => Math.min(...chosen.flatMap((c) => c.spots.flatMap((p) => f.spots.map((q) => Math.hypot(p.m[0] - q.m[0], p.m[1] - q.m[1])))));
+  while (chosen.length < want && left.length) {
+    let best = 0;
+    if (chosen.length) left.forEach((f, i) => dist(f) > dist(left[best]) + 1e-6 && (best = i));
+    chosen.push(left.splice(best, 1)[0]);
+  }
+  return { spots: chosen.flatMap((f) => f.spots), want };
 }
 
 // Tab spots along a piece's outline, shortest reach first: bridges straight out to other
 // material. The fallback for pieces the side tabs couldn't hold: spots are walked along the
 // perimeter, so curves (all short edges) get them too.
-function tabSpots(outer, solid, width = TAB_WIDTH, want = () => true) {
+function tabSpots(outer, solid, width, want = () => true, narrow = false) {
   const side = along([...outer, outer[0]]);
   const half = width / 2;
-  const step = width < TAB_WIDTH ? 1 : Math.max(TAB_WIDTH, side.length / 48);
+  const step = narrow ? 1 : Math.max(width, side.length / 48);
   const spots = [];
   for (let at = step / 2; at < side.length; at += step) {
     const spot = spotAt(side, at, solid, half, want);
@@ -421,12 +455,11 @@ const tabRect = ({ m, u, n: dir, half }, back, end, grow = 0) => {
 
 // How far a tab's holes stay off the piece's edge: `biteOffset`, but never so far that they
 // come within 0.15 mm of the frame across the gap.
-const biteGap = (spot, biteOffset) => Math.max(0, Math.min(biteOffset, spot.reach - BITE.drill - 0.15));
+const biteGap = (spot, biteOffset, drill) => Math.max(0, Math.min(biteOffset, spot.reach - drill - 0.15));
 
 // A tab's mouse bites: a row of holes along the piece's edge, `gap` outside it.
-function bitesOf(spot, gap) {
+function bitesOf(spot, gap, { drill, pitch, count }) {
   const { m, u, n: dir } = spot;
-  const { drill, pitch, count } = BITE;
   const out = gap + drill / 2;
   return Array.from({ length: count }, (_, k) => {
     const s = (k - (count - 1) / 2) * pitch;
@@ -482,20 +515,44 @@ function cutPolyline(pts, polys) {
   return out;
 }
 
+// Closed loops cut where they cross `breaks` (convex polygons): open lines between the breaks,
+// or the loop itself where nothing crosses it. A loop is cut starting outside every break, so
+// the piece running through its first point stays whole.
+function brokenLoops(loops, breaks) {
+  const boxOf = (q) => [Math.min(...q.map((v) => v[0])), Math.min(...q.map((v) => v[1])), Math.max(...q.map((v) => v[0])), Math.max(...q.map((v) => v[1]))];
+  const boxes = breaks.map(boxOf);
+  return loops.flatMap(({ pts, inside }) => {
+    const b = boxOf(pts);
+    const hit = breaks.filter((_, k) => boxes[k][0] <= b[2] && boxes[k][2] >= b[0] && boxes[k][1] <= b[3] && boxes[k][3] >= b[1]);
+    const start = pts.findIndex((q) => !hit.some((r) => insideT(q, q, r)));
+    if (start < 0) return [];
+    const ring = [...pts.slice(start), ...pts.slice(0, start), pts[start]];
+    const parts = cutPolyline(ring, hit);
+    if (parts.length === 1 && parts[0].length === ring.length) return [{ pts, closed: true, inside }];
+    // The first and last pieces meet at the starting point.
+    if (parts.length > 1 && parts[0][0] === ring[0] && parts.at(-1).at(-1) === ring.at(-1)) parts[0] = [...parts.pop(), ...parts[0].slice(1)];
+    const length = (q) => q.reduce((sum, v, i) => (i ? sum + Math.hypot(v[0] - q[i - 1][0], v[1] - q[i - 1][1]) : sum), 0);
+    return parts.filter((q) => length(q) > 0.05).map((q) => ({ pts: q, closed: false, inside }));
+  });
+}
+
+// A piece's outline as loops: its outer edges and its cut-outs (`inside`).
+const loopsOf = (polys) => islands(polys).flatMap(({ outer, holes }) => [{ pts: outer, inside: false }, ...holes.map((pts) => ({ pts, inside: true }))]);
+
 // Clears a piece's copper around its mouse bites: everything keeps `clearance` from the holes.
 // The area is a rectangle over each row of holes, so the copper gets one clean notch per tab.
 // Tracks are cut back, vias in it dropped, pours notched, mask openings cut to match. Returns
 // whether anything changed (nets must be named again: a cut track is two pieces).
-function clearBites(piece, spots, biteOffset, { clearance, maskExpansion = 0 }) {
+function clearBites(piece, spots, biteOffset, { clearance, maskExpansion = 0 }, tab) {
+  const { drill, pitch, count } = tab;
   // Copper is EDGE_CLEARANCE inside the edge already; holes further out than the rest of the
   // clearance need nothing cut.
-  spots = spots.filter((s) => biteGap(s, biteOffset) + EDGE_CLEARANCE < clearance + 1e-9);
+  spots = spots.filter((s) => biteGap(s, biteOffset, drill) + EDGE_CLEARANCE < clearance + 1e-9);
   if (!spots.length) return false;
   const before = piece.maskOpenings;
-  const { drill, pitch, count } = BITE;
   const past = Math.max(0, ((count - 1) / 2) * pitch + drill / 2 - spots[0].half); // holes past the tab's half width
   // How far into the piece the keep-out goes (negative: it starts outside the edge).
-  const depthOf = (s) => clearance - biteGap(s, biteOffset);
+  const depthOf = (s) => clearance - biteGap(s, biteOffset, drill);
   // The keep-out rectangles grown by `grow` (a track's half width, a via's radius).
   const rects = (grow) => spots.map((s) => tabRect(s, depthOf(s) + grow, 2 + grow, past + clearance + grow));
   const inRects = (x, y, grow) => rects(grow).some((r) => insideT([x, y], [x, y], r));
@@ -583,32 +640,41 @@ function renameNets(piece, tag) {
 // `placements` from planSheets → a board model (as generate() returns), plus `loose`: the
 // placements no tab could hold to the sheet. `holes` are the mouse bites (unplated).
 // Corner marks in the rim: fiducials and (on an uncut sheet) pin holes. With three corners the
-// top-left one is left to the sheet's label; with four the label starts after its marks.
+// top-left one is left to the sheet's label; with four the label starts after its marks. `rim` is
+// the frame's width, or { x, y }: at the left and right edges, at the top and bottom.
 // → { fiducials: [{ x, y, diameter, opening }], pins: [holes], problems: [text], labelX }
 export function cornerMarks(W, H, rim, { fiducials = false, pins = false, ...options } = {}) {
   const m = { ...MARKS, ...options };
+  const rx = rim.x ?? rim, ry = rim.y ?? rim;
   const c = m.inset;
   const opening = Math.max(m.fidOpening, m.fidDiameter);
-  const corners = [[W - c, c, -1], [W - c, H - c, -1], [c, H - c, 1], ...(Number(m.corners) === 4 ? [[c, c, 1]] : [])];
+  // Each corner: its centre and which way is inwards (x, y).
+  const corners = [[W - c, c, -1, 1], [W - c, H - c, -1, -1], [c, H - c, 1, -1], ...(Number(m.corners) === 4 ? [[c, c, 1, 1]] : [])];
   const problems = [];
+  const frame = rx === ry ? `a ${rx} mm frame` : `a ${rx} / ${ry} mm frame (sides / top and bottom)`;
+  // Beside a pin hole, a fiducial moves along the wider rail: the top and bottom, or the sides.
+  const alongX = ry >= rx;
   // A mark has to sit in the rim: a pin hole keeps PIN_EDGE of board on both sides, a fiducial's
-  // copper the edge clearance (a fab-cut sheet's frame window is an edge too).
-  const fits = (r, keep) => c - r >= keep - 1e-9 && c + r <= rim - keep + 1e-9;
+  // copper the edge clearance (a fab-cut sheet's frame window is an edge too). In a corner either
+  // rail will do; a fiducial moved off the corner needs its own rail.
+  const fits = (r, keep, room) => c - r >= keep - 1e-9 && c + r <= room - keep + 1e-9;
   let withPins = pins;
-  if (pins && !fits(m.pinDrill / 2, PIN_EDGE)) {
+  if (pins && !fits(m.pinDrill / 2, PIN_EDGE, Math.max(rx, ry))) {
     withPins = false;
-    problems.push(`no pin holes: ${m.pinDrill} mm holes ${c} mm from the edge don't fit a ${rim} mm frame`);
+    problems.push(`no pin holes: ${m.pinDrill} mm holes ${c} mm from the edge don't fit ${frame}`);
   }
   let withFids = fiducials;
-  if (fiducials && !fits(m.fidDiameter / 2, EDGE_CLEARANCE)) {
+  if (fiducials && !fits(m.fidDiameter / 2, EDGE_CLEARANCE, withPins ? (alongX ? ry : rx) : Math.max(rx, ry))) {
     withFids = false;
-    problems.push(`no fiducials: ${m.fidDiameter} mm dots ${c} mm from the edge don't fit a ${rim} mm frame`);
+    problems.push(`no fiducials: ${m.fidDiameter} mm dots ${c} mm from the edge don't fit ${frame}`);
   }
   // Beside a pin hole, the fiducial's opening keeps 0.3 mm of board from the hole.
   const step = withPins ? Math.max(m.fidStep, m.pinDrill / 2 + opening / 2 + 0.3) : 0;
-  const reach = withPins || withFids ? step + Math.max(withPins ? m.pinDrill : 0, withFids ? opening : 0) / 2 : 0;
+  const size = Math.max(withPins ? m.pinDrill : 0, withFids ? opening : 0) / 2;
+  // How far the top-left marks reach along the top edge (the label starts after them).
+  const reach = withPins || withFids ? (alongX ? step : 0) + size : 0;
   return {
-    fiducials: withFids ? corners.map(([x, y, dir]) => ({ x: x + dir * step, y, diameter: m.fidDiameter, opening })) : [],
+    fiducials: withFids ? corners.map(([x, y, dx, dy]) => ({ x: alongX ? x + dx * step : x, y: alongX ? y : y + dy * step, diameter: m.fidDiameter, opening })) : [],
     pins: withPins ? corners.map(([x, y], k) => ({ x, y, drill: m.pinDrill, group: `PIN${k + 1}` })) : [],
     problems,
     labelX: corners.length === 4 && reach ? c + reach + 1 : EDGE_CLEARANCE + 2,
@@ -616,9 +682,12 @@ export function cornerMarks(W, H, rim, { fiducials = false, pins = false, ...opt
 }
 
 // `marks`: the corner marks' settings (MARKS' keys).
-export function buildSheet(placements, { width: W, height: H, gap, rim = 5, mouseBites = true, biteOffset = 0.5, cutting = 'fab', fiducials = false, pins = false, marks: markOptions = {} }, label = '') {
+// `bites`: tab and hole sizes (BITE's keys); `bit`: the router bit of an uncut sheet (its cut lines
+// and `milled`, the area the bit removes, for the preview).
+export function buildSheet(placements, { width: W, height: H, gap, rim = 5, rimX = rim, rimY = rim, mouseBites = true, biteOffset = 0.5, cutting = 'fab', fiducials = false, pins = false, tabs: tabMode = 'sides', bites: biteOptions = {}, bit = gap, marks: markOptions = {} }, label = '') {
+  const tab = tabSizes(biteOptions);
   const placed = placements.map((p, n) => placeBoard(p.item.board, p.rot, p.x, p.y, `P${n + 1}`));
-  const marks = cornerMarks(W, H, rim, { ...markOptions, fiducials, pins: cutting === 'self' && pins });
+  const marks = cornerMarks(W, H, { x: rimX, y: rimY }, { ...markOptions, fiducials, pins: cutting === 'self' && pins });
   const fidOpenings = marks.fiducials.map((f) => ({ kind: 'circle', layer: 'F.Mask', x: f.x, y: f.y, diameter: f.opening }));
   const rails = Math.min(...placed.map((p) => Math.min(...p.outline.flat().map((q) => q[1]))));
   const size = Math.min(2.4, Math.max(1, rails * 0.3));
@@ -639,18 +708,29 @@ export function buildSheet(placements, { width: W, height: H, gap, rim = 5, mous
     components: placed.flatMap((p) => p.components),
     silk: [...placed.flatMap((p) => p.silk), ...labelSilk],
     fiducials: marks.fiducials,
-    markProblems: marks.problems,
+    markProblems: [...marks.problems, ...(mouseBites ? tab.problems : [])],
     maskOpenings: [...placed.flatMap((p) => p.maskOpenings), ...fidOpenings],
     rules: placements[0].item.board.rules,
     sources: { top: null, bottom: null },
   });
-  // Uncut: one rectangle; the pieces' outlines are what the router follows.
-  if (cutting === 'self') {
+  // Uncut: one rectangle; the pieces' outlines are what the router follows, all the way round
+  // (no mouse bites: the pieces come free).
+  const self = cutting === 'self';
+  const sheetRect = [[[0, 0], [W, 0], [W, H], [0, H]]];
+  // The bit's centre round every piece (outline grown by its radius), and what it sweeps away.
+  const centreLines = () => placed.flatMap((p) => loopsOf(fromClip(offset(toClip(p.outline), bit / 2, 'round', 2, 0.005))));
+  const sweep = (route) => fromClip(union(offsetLines(route, bit / 2)));
+  if (self && !mouseBites) {
+    const route = centreLines().map((l) => ({ ...l, closed: true }));
     return {
       ...common(),
-      outline: [[[0, 0], [W, 0], [W, H], [0, H]]],
+      outline: sheetRect,
       holes: marks.pins,
       cuts: placed.flatMap((p) => p.outline),
+      cutLines: placed.flatMap((p) => loopsOf(p.outline).map((l) => ({ ...l, closed: true }))),
+      route,
+      bit,
+      milled: sweep(route),
       stats: { ...sumStats(placements), tabs: 0, windows: 0 },
       loose: [],
     };
@@ -690,9 +770,11 @@ export function buildSheet(placements, { width: W, height: H, gap, rim = 5, mous
     return i;
   };
   const tabs = [];
+  const tabSpotsUsed = [];
   const bitten = placed.map(() => []); // spots with mouse bites, per piece
   const addTab = (n, spot, bites = mouseBites) => {
     tabs.push(tabRect(spot, 0.5, spot.reach + 0.25)); // reaches into both sides, curves included
+    tabSpotsUsed.push(spot);
     if (bites) bitten[n].push(spot);
     for (const t of spot.reaches) parent[find(t === 'frame' ? FRAME : t)] = find(n);
   };
@@ -700,13 +782,15 @@ export function buildSheet(placements, { width: W, height: H, gap, rim = 5, mous
   placed.forEach((p, n) => {
     const solid = solidFor(n);
     const outers = islands(p.outline).map((i) => i.outer);
-    const chosen = outers.flatMap((outer) => sideTabs(outer, solid, clearOf(n)));
+    const found = outers.map((outer) => sideTabs(outer, solid, clearOf(n), tabMode, tab));
+    const chosen = found.flatMap((f) => f.spots);
     // Too few sides (a disc, a sliver): the most spread-out spots round the outline instead.
-    if (chosen.length < 2) {
+    const enough = Math.min(2, found.reduce((sum, f) => sum + f.want, 0));
+    if (chosen.length < enough) {
       const size = Math.max(boxes[n][2] - boxes[n][0], boxes[n][3] - boxes[n][1]);
-      const spots = outers.flatMap((outer) => tabSpots(outer, solid, TAB_WIDTH, (h) => h === 'frame')).filter(clearOf(n));
+      const spots = outers.flatMap((outer) => tabSpots(outer, solid, tab.width, (h) => h === 'frame')).filter(clearOf(n));
       for (const spot of spots) {
-        if (chosen.length >= 2) break;
+        if (chosen.length >= enough) break;
         if (chosen.every((c) => Math.hypot(c.m[0] - spot.m[0], c.m[1] - spot.m[1]) >= size / 3)) chosen.push(spot);
       }
     }
@@ -714,7 +798,7 @@ export function buildSheet(placements, { width: W, height: H, gap, rim = 5, mous
   });
   // A piece the frame doesn't reach (boxed in by others) is bridged to whatever is nearest,
   // with a narrow tab if needed.
-  const spotsOf = placed.map((p, n) => islands(p.outline).flatMap(({ outer }) => tabSpots(outer, solidFor(n))));
+  const spotsOf = placed.map((p, n) => islands(p.outline).flatMap(({ outer }) => tabSpots(outer, solidFor(n), tab.width)));
   for (let narrow = false; ;) {
     let best = null;
     spotsOf.forEach((spots, n) => {
@@ -723,20 +807,42 @@ export function buildSheet(placements, { width: W, height: H, gap, rim = 5, mous
         if (spot.reaches.some((t) => find(t === 'frame' ? FRAME : t) !== find(n)) && (!best || spot.reach < best.spot.reach)) best = { n, spot };
       }
     });
-    if (best) addTab(best.n, best.spot, mouseBites && best.spot.half * 2 >= TAB_WIDTH);
+    if (best) addTab(best.n, best.spot, mouseBites && best.spot.half * 2 >= tab.width);
     else if (!narrow) {
       narrow = true;
       spotsOf.forEach((_, n) => {
-        if (find(n) !== find(FRAME)) spotsOf[n] = islands(placed[n].outline).flatMap(({ outer }) => tabSpots(outer, solidFor(n), NARROW_TAB));
+        if (find(n) !== find(FRAME)) spotsOf[n] = islands(placed[n].outline).flatMap(({ outer }) => tabSpots(outer, solidFor(n), NARROW_TAB, () => true, true));
       });
     } else break;
   }
   // Copper keeps its clearance from the mouse bites.
   const rules = placements[0].item.board.rules;
   placed.forEach((p, n) => {
-    if (clearBites(p, bitten[n], biteOffset, rules)) settle(p, `P${n + 1}`, rules);
+    if (clearBites(p, bitten[n], biteOffset, rules, tab)) settle(p, `P${n + 1}`, rules);
   });
-  const holes = bitten.flatMap((spots, n) => spots.flatMap((spot, k) => bitesOf(spot, biteGap(spot, biteOffset)).map((h) => ({ ...h, group: `MB${n + 1}_${k + 1}` }))));
+  const holes = bitten.flatMap((spots, n) => spots.flatMap((spot, k) => bitesOf(spot, biteGap(spot, biteOffset, tab.drill), tab).map((h) => ({ ...h, group: `MB${n + 1}_${k + 1}` }))));
+
+  // Uncut with mouse bites: the fab drills the bites into the plain rectangle; the router's lines
+  // stop at every tab. Each break is the tab grown by the bit's radius on both sides,
+  // so the bit's round end leaves a full tab. `cutLines` are the pieces' edges (tool outside),
+  // `route` the bit's centre (route on the line), `tabs` what holds each piece.
+  if (self) {
+    const breaks = tabSpotsUsed.map((spot) => tabRect(spot, 0.5, spot.reach + 0.25, bit / 2));
+    const route = brokenLoops(centreLines(), breaks);
+    return {
+      ...common(),
+      outline: sheetRect,
+      holes: [...marks.pins, ...holes],
+      cuts: placed.flatMap((p) => p.outline),
+      cutLines: brokenLoops(placed.flatMap((p) => loopsOf(p.outline)), breaks),
+      route,
+      bit,
+      milled: sweep(route),
+      tabs: tabSpotsUsed.map((spot) => tabRect(spot, 0, spot.reach)),
+      stats: { ...sumStats(placements), tabs: tabs.length, windows: 0 },
+      loose: placements.filter((_, n) => find(n) !== find(FRAME)),
+    };
+  }
 
   // Tabs are wound either way; a clockwise one would cut a hole where it overlaps a piece.
   const tabPaths = toClip(tabs).map((path) => (area(path) < 0 ? path.reverse() : path));

@@ -11,7 +11,7 @@
 //
 //   npm run check
 import { generate } from '../src/gen/generate.js';
-import { DEFAULTS, SIDE_KEYS, EDGE_CLEARANCE } from '../src/params.js';
+import { DEFAULTS, SIDE_KEYS, EDGE_CLEARANCE, SAME_NET_HOLE_GAP } from '../src/params.js';
 import { kicadFiles } from '../src/export/kicad.js';
 import { zip } from '../src/export/zip.js';
 import { unzip } from '../src/export/unzip.js';
@@ -20,7 +20,9 @@ import { planSheets, buildSheet, placedOutline } from '../src/gen/sheet.js';
 import { cutFiles } from '../src/export/cutfile.js';
 import { fabricationFiles } from '../src/export/gerber.js';
 import { mirrorBoard } from '../src/gen/mirror.js';
-import { islands, pointInPolys } from '../src/geom/clip.js';
+import { strokeText } from '../src/board/strokeFont.js';
+import ClipperLib from 'clipper-lib';
+import { islands, pointInPolys, toClip, fromClip, difference, offset as offsetPaths } from '../src/geom/clip.js';
 import { colorSamples, pickColors, colorLabels, hexToRgb, rgbToLab } from '../src/image/color.js';
 
 // ---- synthetic images ------------------------------------------------------
@@ -134,6 +136,11 @@ const CASES = [
   { image: 'tones', params: threeTones('maze', 'via-rings', 'via-field') },
   { image: 'tones', params: threeTones('traces', 'maze', 'via-rings') },
   { image: 'tones', params: threeTones('grid', 'pour', 'maze') },
+  // Via holes through an exposed pour: the vias are the pour's own copper (one net).
+  { image: 'tones', params: threeTones('pour-vias', 'traces', 'silk-dots') },
+  { image: 'ramp', params: { tones: 3, t1: 0.35, t2: 0.62, t3: 0.9, style1: 'traces', style2: 'pour-vias', style3: 'silk-hatch', pourViaSpacing: 0 } },
+  { image: 'tones', params: { ...threeTones('pour-via-field', 'maze', 'pour-vias'), pourViaSpacing: 0 } },
+  { image: 'tones', params: { ...threeTones('traces', 'pour-via-field', 'via-field'), pourViaSpacing: 1 } },
   { image: 'ramp', params: { tones: 3, t1: 0.35, t2: 0.62, t3: 0.9, style1: 'traces', style2: 'via-density', style3: 'silk-hatch', wMin1: 0.15, wMax1: 0.6, wMin3: 0.15, wMax3: 0.5 } },
   { image: 'ramp', params: { tones: 3, t1: 0.35, t2: 0.62, t3: 0.9, style1: 'maze', style2: 'silk-crosshatch', style3: 'silk-stipple', wMin1: 0.2, wMax1: 0.5 } },
   { image: 'ramp', params: { tones: 3, t1: 0.35, t2: 0.62, t3: 0.9, style1: 'traces-masked', style2: 'silk-iso', style3: 'silk-dots' } },
@@ -157,6 +164,7 @@ const CASES = [
   { image: 'tones', params: { layers: 2, outline: 'contour', ...threeTones('traces', 'maze', 'via-rings') }, bottom: { image: 'badge', params: twoTones('via-field', 'traces') } },
   { image: 'cat', params: { layers: 2, outline: 'contour-bottom' }, bottom: { image: 'badge', params: twoTones('maze', 'pour') } },
   { image: 'tones', params: { layers: 2, outline: 'contour-union', ...threeTones('pour', 'traces', 'via-field') }, bottom: { image: 'badge', params: twoTones('traces', 'grid') } },
+  { image: 'tones', params: { layers: 2, outline: 'contour-union', ...threeTones('pour-vias', 'traces', 'maze') }, bottom: { image: 'badge', params: twoTones('pour-vias', 'traces') } },
 ];
 const SIZES = [70, 120];
 
@@ -196,6 +204,17 @@ function copperItems(board, side) {
   });
   const pads = board.pads.map((pd, pi) => ({ ...pd, id: `p${pi}` })).filter(onLayer);
   return { items, pads };
+}
+
+// Vias whose centre is inside a zone on this side, as [via index, zone index]: inside the copper,
+// not near its edge, so the capsule tests above never see them.
+function viasInZones(board, side) {
+  const out = [];
+  board.zones.forEach((z, zi) => {
+    if ((z.layer ?? 'F.Cu')[0] !== side) return;
+    board.vias.forEach((v, vi) => pointInPolys(v.x, v.y, z.polys) && out.push([vi, zi]));
+  });
+  return out;
 }
 
 // Calls visit(A, B, gap) for every pair of items whose copper comes within `reach`.
@@ -250,6 +269,10 @@ function checkClearance(board, clearance, side) {
     if (A.net === B.net) return;
     if (gap < clearance - eps) violations.push(`${side} ${A.kind}/${B.kind} gap ${gap.toFixed(3)} at ${A.a.map((v) => v.toFixed(2))}`);
   });
+  // A via in a copper area is that copper: it must be its net.
+  for (const [vi, zi] of viasInZones(board, side)) {
+    if (board.vias[vi].net !== board.zones[zi].net) violations.push(`${side} via inside a zone of another net at ${board.vias[vi].x.toFixed(2)},${board.vias[vi].y.toFixed(2)}`);
+  }
   // Unplated holes (mouse bites): no copper within the clearance of their edge.
   for (const h of board.holes ?? []) {
     for (const it of items) {
@@ -272,6 +295,32 @@ function checkClearance(board, clearance, side) {
   return violations;
 }
 
+// Drilled holes keep the fab's hole-to-hole distance (JLCPCB): 0.5 mm of board between vias of
+// different nets, SAME_NET_HOLE_GAP between vias of one net (the holes in a pour-vias area).
+function checkHoles(board) {
+  const bad = [];
+  const cell = 2;
+  const grid = new Map();
+  board.vias.forEach((v, i) => {
+    const k = Math.floor(v.x / cell) * 1e6 + Math.floor(v.y / cell);
+    if (!grid.has(k)) grid.set(k, []);
+    grid.get(k).push(i);
+  });
+  board.vias.forEach((a, i) => {
+    const cx = Math.floor(a.x / cell), cy = Math.floor(a.y / cell);
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      for (const j of grid.get((cx + dx) * 1e6 + cy + dy) ?? []) {
+        if (j <= i) continue;
+        const b = board.vias[j];
+        const gap = Math.hypot(a.x - b.x, a.y - b.y) - (a.drill + b.drill) / 2;
+        const need = a.net === b.net ? SAME_NET_HOLE_GAP : 0.5;
+        if (gap < need - eps) bad.push(`holes ${gap.toFixed(3)} mm apart at ${a.x.toFixed(2)},${a.y.toFixed(2)} (${a.net === b.net ? 'same net' : 'different nets'})`);
+      }
+    }
+  });
+  return bad;
+}
+
 // Every track, via, pad and zone has a net, and the copper of each net is one connected
 // piece (what KiCad reports as unconnected items otherwise). Vias join the two layers.
 function checkNets(board) {
@@ -292,6 +341,7 @@ function checkNets(board) {
     for (const pd of pads) netOf.set(pd.id, pd.net);
     nearPairs(items, 0.01, (A, B, gap) => A.net === B.net && gap <= eps && join(A.id, B.id));
     for (const pd of pads) for (const it of items) if (it.net === pd.net && padDist(pd, it) <= eps) join(it.id, pd.id);
+    for (const [vi, zi] of viasInZones(board, side)) if (board.vias[vi].net === board.zones[zi].net) join(`v${vi}`, `z${zi}`);
   }
   const pieces = new Map();
   for (const [id, net] of netOf) {
@@ -543,7 +593,8 @@ function checkSheets(images) {
   items[0].twin = twin;
   items.push(twin);
   const thin = { key: 'thin', need: 5, board: { ...items[0].board, width: 40, height: 1 } }; // left out, not squeezed in
-  const options = { width: 200, height: 150, gap: 1.6, web: 2, rim: 5, prints: 2, trim: true, pairs: true, biteOffset: 0.5 };
+  // The frame is wider at the sides than at the top and bottom.
+  const options = { width: 200, height: 150, gap: 1.6, web: 2, rimX: 6, rimY: 4, prints: 2, trim: true, pairs: true, biteOffset: 0.5 };
   const space = 2 * options.gap + options.web; // milled gap, frame web, milled gap
   const plan = planSheets([...items, thin], options);
   if (plan.thin.length !== 1) bad.push(`${plan.thin.length} thin pieces reported`);
@@ -558,7 +609,7 @@ function checkSheets(images) {
   const beside = all.filter((a) => a.item === items[0]).filter((a) => all.some((b) => b.item === twin && b.sheet === a.sheet && b.rot === (360 - a.rot) % 360 && Math.abs(b.y - a.y) < 1e-6 && (Math.abs(b.x - (a.x + width(a) + space)) < 1e-6 || Math.abs(a.x - (b.x + width(b) + space)) < 1e-6)));
   if (beside.length !== Math.ceil(3 / options.prints)) bad.push(`${beside.length} logo pieces beside their mirror twin`);
   for (const [s, { placements, width, height }] of plan.sheets.entries()) {
-    const board = buildSheet(placements, { width, height, gap: options.gap, rim: options.rim, mouseBites: true, biteOffset: options.biteOffset, fiducials: s === 0 }, `sheet ${s + 1}`);
+    const board = buildSheet(placements, { width, height, gap: options.gap, rimX: options.rimX, rimY: options.rimY, mouseBites: true, biteOffset: options.biteOffset, fiducials: s === 0 }, `sheet ${s + 1}`);
     // Fiducials (asked for on the first sheet): three, on the frame.
     const fids = board.fiducials;
     if (fids.length !== (s === 0 ? 3 : 0)) bad.push(`sheet ${s + 1}: ${fids.length} fiducials`);
@@ -592,16 +643,42 @@ function checkSheets(images) {
       return { n, box: [p.x, p.y, p.x + c[0], p.y + c[1]] };
     });
     for (const a of outlines) {
-      if (a.box[0] < options.rim + options.gap - 1e-6 || a.box[1] < options.rim + options.gap - 1e-6 || a.box[2] > width - options.rim - options.gap + 1e-6 || a.box[3] > height - options.rim - options.gap + 1e-6) bad.push(`sheet ${s + 1} piece ${a.n} is in the frame`);
+      const [ex, ey] = [options.rimX + options.gap, options.rimY + options.gap];
+      if (a.box[0] < ex - 1e-6 || a.box[1] < ey - 1e-6 || a.box[2] > width - ex + 1e-6 || a.box[3] > height - ey + 1e-6) bad.push(`sheet ${s + 1} piece ${a.n} is in the frame`);
+    }
+    // Trimmed to the pieces plus frame and gap on each axis.
+    {
+      const far = (axis) => Math.max(...outlines.map((o) => o.box[axis + 2]));
+      if (width !== Math.ceil(far(0) + options.rimX + options.gap) || height !== Math.ceil(far(1) + options.rimY + options.gap)) bad.push(`sheet ${s + 1} is ${width} × ${height}, not trimmed to its frame`);
     }
   }
+  // Half the sides: fewer tabs, still at least one per piece, and the sheet still one piece.
+  {
+    const [{ placements, width, height }] = plan.sheets;
+    const tabSets = (board, n) => new Set(board.holes.filter((h) => h.group.startsWith(`MB${n + 1}_`)).map((h) => h.group)).size;
+    const build = (tabs) => buildSheet(placements, { width, height, gap: options.gap, rimX: options.rimX, rimY: options.rimY, mouseBites: true, biteOffset: options.biteOffset, tabs }, 'half');
+    const all = build('sides'), half = build('half');
+    if (half.holes.length >= all.holes.length) bad.push(`half the sides: ${half.holes.length / 5} tabs, one per side: ${all.holes.length / 5}`);
+    placements.forEach((_, n) => {
+      if (tabSets(half, n) < 1 || tabSets(half, n) > tabSets(all, n)) bad.push(`half the sides: piece ${n + 1} has ${tabSets(half, n)} tabs (${tabSets(all, n)} with one per side)`);
+    });
+    if (islands(half.outline).length !== 1 || half.loose.length) bad.push('half the sides: the sheet falls apart');
+    bad.push(...[...checkClearance(half, DEFAULTS.clearance, 'F'), ...checkNets(half), ...checkEdge(half)].map((m) => `half the sides: ${m}`));
+  }
   bad.push(...checkUncut(items, options));
+  bad.push(...checkTabbedUncut(items, options));
   return { bad, sheets: plan.sheets.length, pieces: plan.pieces };
 }
 
 // An uncut sheet: one rectangle, pieces `spacing` apart, pin holes and fiducials on the rim, and
 // a cut file holding every piece's outline.
 function checkUncut(items, base) {
+  // Sides wider than top and bottom (fiducials move down the sides beside the pin holes) and the
+  // other way round (they move along the top and bottom).
+  return [checkUncutWith(items, { ...base, rimX: 7, rimY: 4 }, true), checkUncutWith(items, { ...base, rimX: 4.5, rimY: 7 }, false)].flat();
+}
+
+function checkUncutWith(items, base, allVariants) {
   const bad = [];
   const spacing = 3;
   const options = { ...base, gap: spacing / 2, web: 0 };
@@ -617,23 +694,34 @@ function checkUncut(items, base) {
     { name: ' (4 corners)', marks: { corners: 4, inset: 3, pinDrill: 1.5, fidDiameter: 1.2, fidOpening: 2.6, fidStep: 4 }, pins: 4, fids: 4, drill: 1.5 },
     { name: ' (marks too big)', marks: { pinDrill: 6, fidDiameter: 3, inset: 1 }, pins: 0, fids: 0, problems: 2 },
   ];
-  for (const [s, { placements, width, height }] of plan.sheets.entries()) for (const v of s ? variants.slice(0, 1) : variants) {
-    const tag = `uncut sheet ${s + 1}${v.name}`;
-    const board = buildSheet(placements, { width, height, rim: options.rim, cutting: 'self', pins: true, fiducials: true, marks: v.marks }, tag);
+  for (const [s, { placements, width, height }] of plan.sheets.entries()) for (const v of s || !allVariants ? variants.slice(0, 1) : variants) {
+    const tag = `uncut sheet ${s + 1}${v.name} (frame ${options.rimX} / ${options.rimY})`;
+    const board = buildSheet(placements, { width, height, rimX: options.rimX, rimY: options.rimY, cutting: 'self', mouseBites: false, bit: 2, pins: true, fiducials: true, marks: v.marks }, tag);
     const [rect] = board.outline;
     if (board.outline.length !== 1 || rect.length !== 4 || rect.some(([x, y]) => (x !== 0 && x !== width) || (y !== 0 && y !== height))) bad.push(`${tag}: outline isn't the plain sheet`);
     if (board.holes.length !== v.pins || board.holes.some((h) => h.drill !== v.drill || !h.group.startsWith('PIN'))) bad.push(`${tag}: ${board.holes.length} holes, expected ${v.pins} pin holes`);
     if (board.fiducials.length !== v.fids) bad.push(`${tag}: ${board.fiducials.length} fiducials`);
     if (board.markProblems.length !== (v.problems ?? 0)) bad.push(`${tag}: ${board.markProblems.length} mark problems reported`);
-    // Marks keep to the rim: inside the sheet by `inset`, clear of the pieces' area.
+    // Marks keep to the rim (the side rails or the top and bottom ones), inside the sheet's edge.
     for (const mk of [...board.holes, ...board.fiducials]) {
       const r = (mk.drill ?? mk.diameter) / 2;
-      const d = Math.min(mk.x, mk.y, width - mk.x, height - mk.y);
-      if (d - r < 0.3 - 1e-6 || d + r > options.rim + 1e-6) bad.push(`${tag}: mark at ${mk.x.toFixed(2)},${mk.y.toFixed(2)} leaves the rim`);
+      const dx = Math.min(mk.x, width - mk.x), dy = Math.min(mk.y, height - mk.y);
+      if (Math.min(dx, dy) - r < 0.3 - 1e-6 || (dx + r > options.rimX + 1e-6 && dy + r > options.rimY + 1e-6)) bad.push(`${tag}: mark at ${mk.x.toFixed(2)},${mk.y.toFixed(2)} leaves the rim`);
     }
-    // The sheet name starts after the top-left marks.
+    // Beside a pin hole, a fiducial moves along the wider rail.
+    if (board.fiducials.length && board.holes.length) {
+      const [f, h] = [board.fiducials[0], board.holes[0]];
+      if ((options.rimY >= options.rimX) !== (Math.abs(f.y - h.y) < 1e-9)) bad.push(`${tag}: fiducials beside the pins on the narrow rail`);
+    }
+    // The sheet name doesn't sit on any mark.
     const label = board.silk.find((t) => t.text === tag);
-    if (Number(v.marks.corners) === 4 && label && label.x < v.marks.inset + v.marks.fidStep) bad.push(`${tag}: the sheet name sits on the top-left marks`);
+    if (label) {
+      for (const mk of [...board.holes, ...board.fiducials]) {
+        const r = (mk.opening ?? mk.drill ?? mk.diameter) / 2;
+        const xs = strokeText(label.text, label.x, label.y, label.size, label.anchor).flat().map((q) => q[0]);
+        if (mk.y - r < label.y + 0.2 && mk.y + r > label.y - label.size - 0.2 && mk.x + r > Math.min(...xs) - 0.2 && mk.x - r < Math.max(...xs) + 0.2) bad.push(`${tag}: the sheet name sits on the mark at ${mk.x.toFixed(2)},${mk.y.toFixed(2)}`);
+      }
+    }
     const shapes = placements.map(placedOutline);
     if (board.cuts.length !== shapes.flat().length) bad.push(`${tag}: ${board.cuts.length} cut lines for ${shapes.flat().length} outlines`);
     // Pieces keep `spacing` from each other (the router's bit) and rim + spacing / 2 from the edge.
@@ -642,7 +730,8 @@ function checkUncut(items, base) {
       return [Math.min(...q.map((v) => v[0])), Math.min(...q.map((v) => v[1])), Math.max(...q.map((v) => v[0])), Math.max(...q.map((v) => v[1]))];
     });
     boxes.forEach((b, n) => {
-      if (b[0] < options.rim + spacing / 2 - 1e-6 || b[1] < options.rim + spacing / 2 - 1e-6 || b[2] > width - options.rim - spacing / 2 + 1e-6 || b[3] > height - options.rim - spacing / 2 + 1e-6) bad.push(`${tag}: piece ${n + 1} is in the rim`);
+      const [ex, ey] = [options.rimX + spacing / 2, options.rimY + spacing / 2];
+      if (b[0] < ex - 1e-6 || b[1] < ey - 1e-6 || b[2] > width - ex + 1e-6 || b[3] > height - ey + 1e-6) bad.push(`${tag}: piece ${n + 1} is in the rim`);
     });
     let closest = Infinity;
     for (let a = 0; a < shapes.length; a++) {
@@ -660,8 +749,19 @@ function checkUncut(items, base) {
     const files = cutFiles(board, 'check');
     const dxf = files['check-cut.dxf'].split('\r\n');
     const count = (what) => dxf.filter((l, i) => l === what && dxf[i - 1] === '0').length;
-    if (count('POLYLINE') !== board.cuts.length + 1 || count('CIRCLE') !== v.pins + v.fids || dxf.at(-2) !== 'EOF') bad.push(`${tag}: cut DXF has ${count('POLYLINE')} polylines, ${count('CIRCLE')} circles`);
-    if ((files['check-cut.svg'].match(/<path /g) ?? []).length !== board.cuts.length + 1) bad.push(`${tag}: cut SVG paths don't match`);
+    if (board.cutLines.length !== board.cuts.length || board.cutLines.some((l) => !l.closed)) bad.push(`${tag}: cut lines aren't the closed outlines`);
+    // The bit's route goes round every piece and its sweep stays off the next piece.
+    if (board.route.length !== board.cuts.length || board.route.some((l) => !l.closed) || !board.milled.length) bad.push(`${tag}: ${board.route.length} closed routes for ${board.cuts.length} outlines`);
+    const others = (n) => shapes.flatMap((polys, k) => (k === n ? [] : polys)).flatMap((poly) => poly.map((q, i) => [q, poly[(i + 1) % poly.length]]));
+    let reach = Infinity;
+    shapes.forEach((polys, n) => {
+      const segs = others(n);
+      const own = loopsAround(polys);
+      for (const l of board.route) if (own(l.pts[0])) for (const q of l.pts) for (const [u, w] of segs) reach = Math.min(reach, pointSeg(q, u, w));
+    });
+    if (reach < 1 - 0.01) bad.push(`${tag}: the bit's centre comes ${reach.toFixed(3)} mm from another piece`);
+    if (count('POLYLINE') !== board.cuts.length + board.route.length + 1 || count('CIRCLE') !== v.pins + v.fids || dxf.at(-2) !== 'EOF') bad.push(`${tag}: cut DXF has ${count('POLYLINE')} polylines, ${count('CIRCLE')} circles`);
+    if ((files['check-cut.svg'].match(/<path /g) ?? []).length !== board.cuts.length + board.route.length + 2) bad.push(`${tag}: cut SVG paths don't match`);
     // The Gerber route: one closed draw per cut line (start move + a draw per vertex and back),
     // mm, ending properly; the marks layer flashes each fiducial; the pins' Excellon has 3 holes.
     const gm1 = files['check-cut.gm1'];
@@ -676,6 +776,79 @@ function checkUncut(items, base) {
       if (!fab.includes(xy) || !files['check-cut-marks.gbr'].includes(xy)) bad.push(`${tag}: fiducial at ${fd.x},${fd.y} not in both the fab and the cut Gerbers`);
     }
   }
+  return bad;
+}
+
+// Whether a route loop (its first point) belongs to this piece: within 1.01 mm of its outline.
+function loopsAround(polys) {
+  const segs = polys.flatMap((poly) => poly.map((q, i) => [q, poly[(i + 1) % poly.length]]));
+  return (q) => segs.some(([u, w]) => pointSeg(q, u, w) < 1.01);
+}
+
+// An uncut sheet with mouse bites: the milled layout with the router bit as the gap, bites drilled
+// by the fab, cut lines that stop at the tabs. With the bit's channels cut out the sheet must stay
+// one piece (every piece held), the bit's centre never comes nearer a piece than its radius, and
+// the cut file holds the route, tabs and bites.
+function checkTabbedUncut(items, base) {
+  const bad = [];
+  const bit = 2;
+  const options = { ...base, gap: bit, web: 2 };
+  const plan = planSheets(items, options);
+  const [{ placements, width, height }] = plan.sheets;
+  const tag = 'uncut sheet with tabs';
+  // Tab and hole sizes are settings: 6 mm tabs with seven 0.5 mm holes 0.3 mm apart.
+  const bites = { width: 6, count: 7, drill: 0.5, web: 0.3 };
+  const board = buildSheet(placements, { width, height, gap: bit, bit, rimX: options.rimX, rimY: options.rimY, cutting: 'self', mouseBites: true, biteOffset: 0.5, tabs: 'half', bites, pins: true, fiducials: true }, tag);
+  if (!board.milled?.length) bad.push(`${tag}: no milled area`);
+  const tooMany = buildSheet(placements, { width, height, gap: bit, bit, rimX: options.rimX, rimY: options.rimY, cutting: 'self', mouseBites: true, bites: { ...bites, count: 12 } }, tag);
+  if (tooMany.markProblems.length !== 1 || tooMany.holes.length !== new Set(tooMany.holes.map((h) => h.group)).size * 7) bad.push(`${tag}: 12 holes on a 6 mm tab weren't cut to 7 and reported`);
+  const [rect] = board.outline;
+  if (board.outline.length !== 1 || rect.length !== 4) bad.push(`${tag}: outline isn't the plain sheet`);
+  const biteHoles = board.holes.filter((h) => h.group.startsWith('MB'));
+  if (!biteHoles.length || biteHoles.length !== new Set(biteHoles.map((h) => h.group)).size * 7 || biteHoles.some((h) => h.drill !== 0.5)) bad.push(`${tag}: ${biteHoles.length} mouse bites`);
+  // Holes of one tab 0.8 mm apart (0.5 hole + 0.3 board).
+  const firstTab = biteHoles.filter((h) => h.group === biteHoles[0].group);
+  if (Math.abs(Math.hypot(firstTab[1].x - firstTab[0].x, firstTab[1].y - firstTab[0].y) - 0.8) > 1e-6) bad.push(`${tag}: bite holes not 0.8 mm apart`);
+  if (board.holes.filter((h) => h.group.startsWith('PIN')).length !== 3) bad.push(`${tag}: pin holes missing`);
+  if (board.loose.length) bad.push(`${tag}: ${board.loose.length} pieces loose`);
+  if (!board.cutLines.some((l) => !l.closed) || !board.route.some((l) => !l.closed)) bad.push(`${tag}: no cut line stops at a tab`);
+  // Cut the bit's channels (route lines grown by its radius) out of the sheet: still one piece.
+  const co = new ClipperLib.ClipperOffset(2, 5);
+  for (const l of board.route) {
+    co.AddPath(toClip([l.pts])[0], ClipperLib.JoinType.jtRound, l.closed ? ClipperLib.EndType.etClosedLine : ClipperLib.EndType.etOpenRound);
+  }
+  const channels = new ClipperLib.Paths();
+  co.Execute(channels, (bit / 2) * 1000);
+  // Offcuts boxed in by neighbours' channels come free (the fab would mill them away); every
+  // piece must stay on the one piece of sheet that holds them all.
+  const left = islands(fromClip(difference(toClip(board.outline), channels)));
+  const shapes = placements.map(placedOutline);
+  const inner = shapes.map((polys) => fromClip(ClipperLib.Clipper.SimplifyPolygons(toClip(polys), ClipperLib.PolyFillType.pftNonZero)));
+  const holder = left.map((i) => [i.outer, ...i.holes]);
+  const heldBy = (polys) => {
+    // A point well inside the piece: a vertex of the piece shrunk by 0.5 mm.
+    const shrunk = fromClip(offsetPaths(toClip(polys), -0.5));
+    const q = shrunk[0]?.[0];
+    return q ? holder.findIndex((h) => pointInPolys(q[0], q[1], h)) : -1;
+  };
+  const owners = new Set(inner.map(heldBy));
+  if (owners.size !== 1 || owners.has(-1)) bad.push(`${tag}: once routed, pieces are on ${owners.size} separate bits of sheet`);
+  // The bit's centre stays its radius off every piece (round joins: 5 µm arc tolerance).
+  const segs = shapes.flat().flatMap((poly) => poly.map((q, i) => [q, poly[(i + 1) % poly.length]]));
+  let closest = Infinity;
+  for (const l of board.route) for (const q of l.pts) for (const [u, v] of segs) closest = Math.min(closest, pointSeg(q, u, v));
+  if (closest < bit / 2 - 0.01) bad.push(`${tag}: the bit's centre comes ${closest.toFixed(3)} mm from a piece`);
+  bad.push(...[...checkClearance(board, DEFAULTS.clearance, 'F'), ...checkNets(board), ...checkOutline(board), ...checkEdge(board), ...checkKicad(board)].map((m) => `${tag}: ${m}`));
+  const files = cutFiles(board, 'check');
+  const dxf = files['check-cut.dxf'].split('\r\n');
+  const onLayer = (kind, layer) => dxf.filter((l, i) => l === kind && dxf[i - 1] === '0' && dxf[i + 2] === layer).length;
+  if (onLayer('POLYLINE', 'ROUTE') !== board.route.length || onLayer('POLYLINE', 'TABS') !== board.tabs.length || onLayer('CIRCLE', 'BITES') !== biteHoles.length) bad.push(`${tag}: cut DXF route/tabs/bites don't match`);
+  if (onLayer('POLYLINE', 'CUT_OUTSIDE') + onLayer('POLYLINE', 'CUT_INSIDE') !== board.cutLines.length) bad.push(`${tag}: cut DXF cut lines don't match`);
+  const routeGbr = files['check-cut-route.gbr'] ?? '';
+  if (!routeGbr.includes(`C,${bit.toFixed(6)}*%`)) bad.push(`${tag}: route Gerber isn't drawn with the bit`);
+  const gm1 = files['check-cut.gm1'];
+  const draws = (gm1.match(/D01\*/g) ?? []).length;
+  if (draws !== board.cutLines.reduce((n, l) => n + l.pts.length - (l.closed ? 0 : 1), 0)) bad.push(`${tag}: cut Gerber has ${draws} draws`);
   return bad;
 }
 
@@ -749,6 +922,7 @@ for (const size of SIZES) {
     const bad = [
       ...checkClearance(board, p.clearance, 'F'),
       ...(board.layers === 2 ? checkClearance(board, p.clearance, 'B') : []),
+      ...checkHoles(board),
       ...checkNets(board),
       ...checkOutline(board),
       ...checkEdge(board),

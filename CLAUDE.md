@@ -83,7 +83,7 @@ Key files:
 | `src/board/footprints.js` | footprint library (IPC-ish land patterns) |
 | `src/board/strokeFont.js` | single-stroke font; silkscreen text everywhere (Gerber has no fonts) |
 | `src/main.js` | UI wiring: steps, 1/2 layers and side panels, project save/open, exports, 2D/3D tabs, board side switch |
-| `src/export/cutfile.js` | an uncut sheet's cut lines as DXF (R12) and SVG, for the owner's own router |
+| `src/export/cutfile.js` | an uncut sheet's cut lines (broken at tabs), the bit's centre path, tabs, bites and marks as Gerber, DXF (R12) and SVG, for the owner's own router / PCB mill |
 | `src/session.js` | the session in IndexedDB (survives reloads), base64 helpers for the batch ZIP in project files |
 
 ### UI look and layout
@@ -206,7 +206,10 @@ The Batch step's *Sheets* view lays pieces out on real boards for a fab (`gen/sh
   only, never on the board.
 - **Sheet board:** pieces plus a frame (the sheet minus `gap` around all pieces; slivers under
   `MIN_FRAME` (1.2 mm, below the thinnest web) and pockets go: at 2 mm it ate the 2 mm webs between
-  twins; `npm run check` counts one frame window per piece, `stats.windows`) plus tabs. **One tab per side** (`sideTabs`): sides are runs between
+  twins; `npm run check` counts one frame window per piece, `stats.windows`) plus tabs. **One tab per side**, or
+  (*Tabs: Half the sides*, `tabs: 'half'`, the app's default since Dec 2026, the owner's request: 4 sides → 2,
+  3 → 1) half the sides rounded down, at least one: the longest side's tab, then each time the side
+  furthest from those chosen (`sideTabs`; `buildSheet`'s own default stays 'sides'): sides are runs between
   corners (turns > 30° on the outline simplified to 0.2 mm), a side ≥ 7 mm gets a 5 mm tab in its
   middle (one per 55 mm on long sides), slid along it when blocked, to the frame only. Fewer than
   two: spread-out perimeter spots; a piece the frame can't reach is bridged to a neighbour, narrow
@@ -214,7 +217,9 @@ The Batch step's *Sheets* view lays pieces out on real boards for a fab (`gen/sh
   0.3–0.4 mm between, a set every 50–60 mm, holes ⅓ into the board or on the gap's centreline. Tabs must be wound positive:
   a clockwise one cut a hole where it overlapped a piece, which put copper too close to the edge.
   `npm run check` tests with geometry that a sheet is one piece.
-- **Mouse bites** (`mouseBites`, on): 5 × 0.6 mm unplated holes per tab at 0.95 mm pitch, `biteOffset`
+- **Mouse bites** (`mouseBites`, on): 5 × 0.6 mm unplated holes per tab at 0.95 mm pitch (settings
+  since Dec 2026: *Tab width*, *Holes per tab*, *Hole size*, *Board between holes*; `tabSizes` in
+  sheet.js, defaults `BITE`; holes that don't fit across the tab are dropped and reported), `biteOffset`
   (*Bites away from piece*, 0.5 mm = the middle of a 1.6 mm gap) between the piece's edge and the holes,
   capped 0.15 mm short of the frame (`biteGap`). They used to reach ⅓ into the piece for a flush
   break; the owner found that chipped the pieces and files the nub flat instead. They are
@@ -238,9 +243,22 @@ The Batch step's *Sheets* view lays pieces out on real boards for a fab (`gen/sh
   outline with no tabs or slots (counted as one design, cut apart by hand): the *Cut it yourself*
   mode below.
 - **Cut it yourself** (`cutting: 'self'`, Dec 2026, the owner's request: print without milled
-  gaps, cut elsewhere): `buildSheet` returns the plain rectangle as outline, no frame, tabs or bites,
-  and `board.cuts` = the placed pieces' outlines. Nesting uses `gap = spacing / 2, web = 0`
-  (`nestOptions` in main.js), so pieces are `spacing` apart (default 3 mm, at least the router bit).
+  gaps, cut elsewhere): `buildSheet` returns the plain rectangle as outline, and `board.cuts` = the
+  placed pieces' outlines, `board.cutLines` = what the router cuts (`{ pts, closed, inside }`).
+  Without mouse bites: no frame or tabs, nesting uses `gap = spacing / 2, web = 0` (`nestOptions` in
+  main.js), pieces are `spacing` apart (default 3 mm, at least the router bit), cut lines are closed.
+  Every uncut sheet has `route` (the bit's centre: outline grown by `bit / 2`) and `milled` (what the
+  bit sweeps away, `offsetLines`); the preview draws `milled` as cut through (*Show the router's cut*,
+  preview only) and the cut SVG fills it. Without bites the spacing is at least the bit (`nestOptions`).
+  **With mouse bites** (on by default): the milled layout with *Router bit* (`bit`, 2 mm) as `gap`,
+  tabs and bites found exactly as for the fab (the frame is only used to place them), bites in
+  `board.holes`. The cut lines stop at the tabs (`brokenLoops`), each break the tab grown by the bit's
+  radius so its round end leaves a full 5 mm tab; `board.route` is the bit's centre (outline grown
+  by `bit / 2`, round) with the same breaks, `board.tabs` the tab rectangles. The cut file adds
+  `-cut-route.gbr` (drawn with the bit's width) and DXF layers ROUTE, TABS, BITES: open lines have no
+  outside, so a CAM program needs the centre path. Offcuts boxed in by neighbours' channels come
+  free (the fab mills those pockets away); `npm run check` routes the sheet (channels = route grown
+  by the bit's radius) and checks every piece is still held by one piece of sheet.
   The cut lines **never go to the fab**: not in the Gerbers (they would make the sheet look like many
   designs), only in `export/cutfile.js`: `-cut.gm1` (Gerber X2 Profile of the pieces' outlines, not the
   sheet edge, for PCB milling software: the owner's university has a PCB mill), `-cut-marks.gbr`
@@ -261,7 +279,12 @@ The Batch step's *Sheets* view lays pieces out on real boards for a fab (`gen/sh
   corners (with 4 the sheet name starts after the top-left marks, `labelX`), *Marks from the edge*
   (centres, 2.5 mm), *Pin hole size* (3 mm; 1.5 mm in 4 corners is what LPKF's camera takes as
   drilled fiducials), *Fiducial size* / *mask opening* (1 / 2 mm), *Fiducial beside pin hole* (5 mm,
-  grown so the opening keeps 0.3 mm from the hole). A mark that doesn't fit the rim (pin holes keep
+  grown so the opening keeps 0.3 mm from the hole). The frame round the sheet is two settings
+  (Dec 2026): *Frame left and right* (`rimX`) and *Frame top and bottom* (`rimY`); projects with
+  the old single `rim` open with both at its value. A corner mark may sit in either rail; a fiducial
+  beside a pin hole moves along the wider one (top/bottom when `rimY ≥ rimX`, else down the sides),
+  and `npm run check` tries both and checks the sheet name sits on no mark (measured with the stroke
+  font). A mark that doesn't fit the rim (pin holes keep
   0.5 mm of board each side, fiducial copper `EDGE_CLEARANCE`) is left out and reported
   (`board.markProblems`, the status line). Copper flash on F.Cu plus a 2 mm `circle`
   mask opening in `maskOpenings`; in KiCad a `PCB_Art:Fiducial` footprint (smd circle pad, no net,
@@ -280,7 +303,7 @@ silk-hatch) have a width for light and for dark areas (`wMin{i}`/`wMax{i}`); equ
 mean no shading, which is how projects from before shading open (and keep their boards).
 In the sidebar each tone is a card (`type: 'card'` in params.js) with a swatch in its
 texture's `STYLE_COLORS`; the Textures section only shows settings a used texture needs. Each tone's **texture** decides which
-layers it uses: `traces`, `traces-masked`, `pour`, `pour-masked`, `grid`, `maze`,
+layers it uses: `traces`, `traces-masked`, `pour`, `pour-vias`, `pour-via-field`, `pour-masked`, `grid`, `maze`,
 `via-rings`, `via-field`, `silk-hatch`, `silk-contour`, `silk-dots`, `bare`, `none`.
 
 **Angles per tone.** *Shape: 0°/45°/90° only* (`snap{i}`, on) snaps the tone's shape (`buildShape`
@@ -329,9 +352,8 @@ on a tone arms `startPicking`; the next click on the original samples 3 × 3 pix
 the board is made from, which accounts for the image being scaled to fit and mirrored. Old projects
 open in brightness mode with the same boards.
 
-To add a texture: add it to `STYLES` in `params.js`, a case in `generate.js`, a colour in
-`TONE_COLORS` in `main.js`, a generator in `textures.js` if needed, and a case in
-`scripts/check.mjs`.
+To add a texture: add it to `STYLE_GROUPS` and `STYLE_COLORS` in `params.js`, a case in
+`generate.js`, a generator in `textures.js` if needed, and a case in `scripts/check.mjs`.
 
 ## Invariants — don't break these
 
@@ -353,7 +375,12 @@ version produced shorts:
   touches shares one, everything else gets its own. Same net may touch, different nets must
   keep `clearance` — the KiCad rule. The generator marks copper meant to touch (grid lines,
   maze branches) with a shared `net`; nets.js then splits it into the pieces that really
-  connect. `npm run check` verifies that each net is one connected piece.
+  connect. A via inside a zone is part of it (`POUR_VIA_STYLES`: via holes through an exposed pour,
+  by density or an even field, wholly inside the pour); the checker tests vias inside zones too,
+  which edge-only tests missed. Those holes are one net, so they may be closer than other vias:
+  `pourViaPitch` (params.js) goes from drill + `SAME_NET_HOLE_GAP` (0.254 mm, JLCPCB same-net
+  via-to-via) at *Via spacing in copper* 0 to pad + clearance at 1. `checkHoles` checks every via
+  pair: 0.5 mm of board between holes of different nets, 0.254 mm within one. `npm run check` verifies that each net is one connected piece.
 - A brightness tone is its threshold shape minus the union of *all* darker shapes, not just
   the previous one: each shape is smoothed and snapped on its own, so they don't always nest,
   and with close thresholds (10 tones) a light tone overlapped a dark one and shorted copper.
@@ -439,7 +466,7 @@ There are no UI tests. What has worked:
 From JLCPCB's capabilities page, 1–2 layer, 1 oz: tracks 0.10/0.10 mm minimum under mask, but
 **0.25/0.25 mm for traces the mask leaves bare, ENIG only** (risk of shorts with HASL): that is
 every gold art trace (`traces`, `maze`, `grid`). Via 0.15/0.25 mm minimum (0.3/0.6 mm, our default,
-is the cheap standard), via hole to track 0.2 mm, mask bridge 0.10 mm (blue/green/red…, 0.13 black/
+is the cheap standard), via hole to via hole 0.5 mm between nets and 0.254 mm within one (`checkHoles`), via hole to track 0.2 mm, mask bridge 0.10 mm (blue/green/red…, 0.13 black/
 white), mask opening to neighbouring trace 0.09 mm, silk line 0.15 mm, text height 1.0 mm, copper to
 routed edge 0.2 mm (we keep 0.3), NPTH ≥ 0.5 mm (mouse bites 0.6), hatched grid 0.25 mm.
 Pours drop copper thinner than `MIN_COPPER` (0.10 mm, params.js) with a round opening (a free border pour
@@ -515,6 +542,9 @@ ones from `DEFAULTS`, so old projects keep opening as parameters are added.
 - [x] JLCPCB fab limits in the warnings, 0.25 mm default widths, pours without sub-0.10 mm copper
 - [x] Project files and the browser session keep the whole batch; Colour orbs is the default sample
 - [x] Sheets: fiducials, and an uncut sheet (one design at the fab) with a DXF/SVG cut file and pin holes
+- [x] Copper + via density / via field textures (holes down to the fab's same-net spacing), hole-to-hole check
+- [x] Sheets: tabs on half the sides, tab and mouse-bite sizes, separate side / top-bottom frame
+- [x] Uncut sheets with mouse bites: cut lines that stop at the tabs, router bit path, the bit's cut shown in the preview
 - [ ] Open a KiCad export in real KiCad 8/9 and run its DRC (`kicad-cli pcb drc`); KiCad
       isn't installed on the owner's Mac yet
 - [ ] Upload a real Gerber ZIP to JLCPCB/PCBWay and check their viewer; order a test board

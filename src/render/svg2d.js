@@ -132,19 +132,22 @@ export function renderSVG(fullBoard, opts) {
       }
     }
     if (show('silk')) pcb += silk(board.silk, silkC);
-    const holes = [...board.vias, ...(board.holes ?? [])]; // plated and unplated (mouse bites)
-    if (show('drill') && holes.length) {
+    const holes = show('drill') ? [...board.vias, ...(board.holes ?? [])] : []; // plated and unplated (mouse bites)
+    // An uncut sheet's router cut (`milled`, when the preview asks for it) goes through like a hole.
+    const milled = board.milled ?? [];
+    if (holes.length || milled.length) {
       // Real holes: cut through everything drawn so far.
       defs.push(
         `<mask id="pcb-holes" ${region}><rect x="-1" y="-1" width="${f(W + 2)}" height="${f(H + 2)}" fill="#fff"/>` +
           circles(holes, (v) => v.drill / 2, '#000') +
+          (milled.length ? fills([milled], '#000') : '') +
           `</mask>`,
       );
       body += `<g mask="url(#pcb-holes)">${pcb}</g>`;
     } else {
       body += pcb;
     }
-    if (show('edge')) body += cutLines(board.cuts, CAD.edge);
+    if (show('edge')) body += cutLines(board.cutLines, CAD.edge);
     body += parts(board, show('parts') ? componentBody : null, interactive);
   } else {
     if (show('edge')) body += `<path d="${outlineD}" fill="none" stroke="${CAD.edge}" stroke-width="0.15"/>`;
@@ -160,7 +163,8 @@ export function renderSVG(fullBoard, opts) {
     }
     if (show('silk')) body += silk(board.silk, cad.silk);
     if (show('drill')) body += circles([...board.vias, ...(board.holes ?? [])], (v) => v.drill / 2, CAD.drill);
-    if (show('edge')) body += cutLines(board.cuts, CAD.edge);
+    if (show('edge') && board.milled?.length) body += `<g opacity="0.3" pointer-events="none">${fills([board.milled], CAD.edge)}</g>`;
+    if (show('edge')) body += cutLines(board.cutLines, CAD.edge);
     body += parts(board, show('parts') ? fabOutline : null, interactive);
   }
 
@@ -188,8 +192,11 @@ export function renderSVG(fullBoard, opts) {
 }
 
 // An uncut sheet's cut lines (where the pieces are routed out later), dashed.
-const cutLines = (polys, color) =>
-  polys.length ? `<path d="${polysD(polys)}" fill="none" stroke="${color}" stroke-width="0.15" stroke-dasharray="0.8 0.5" pointer-events="none"/>` : '';
+// An uncut sheet's cut lines (`{ pts, closed }`: open where a tab holds the piece), dashed.
+const cutLines = (lines, color) =>
+  lines.length
+    ? `<path d="${lines.map((l) => `M${l.pts.map(([x, y]) => `${f(x)} ${f(y)}`).join('L')}${l.closed ? 'Z' : ''}`).join('')}" fill="none" stroke="${color}" stroke-width="0.15" stroke-dasharray="0.8 0.5" pointer-events="none"/>`
+    : '';
 
 // The parts of the board visible from one side.
 function sideView(board, side) {
@@ -204,7 +211,7 @@ function sideView(board, side) {
     maskOpenings: board.maskOpenings.filter(on),
     silk: board.silk.filter(on),
     fiducials: side === 'top' ? board.fiducials ?? [] : [],
-    cuts: board.cuts ?? [],
+    cutLines: board.cutLines ?? [],
     shape: board.shapes?.[side] ?? board.shape ?? [],
     source: board.sources?.[side] ?? (side === 'top' ? board.source : null),
   };

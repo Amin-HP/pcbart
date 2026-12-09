@@ -133,6 +133,16 @@ export function offset(paths, delta, join = 'miter', miterLimit = 2, arcToleranc
   return out;
 }
 
+// Lines (`{ pts, closed }`, mm) grown by `delta` all round, ends rounded: the area a round tool
+// of radius `delta` sweeps following them. Clipper paths.
+export function offsetLines(lines, delta, arcTolerance = 0.005) {
+  const co = new ClipperLib.ClipperOffset(2, arcTolerance * SCALE);
+  for (const l of lines) co.AddPath(toClip([l.pts])[0], ClipperLib.JoinType.jtRound, l.closed ? ClipperLib.EndType.etClosedLine : ClipperLib.EndType.etOpenRound);
+  const out = [];
+  co.Execute(out, delta * SCALE);
+  return out;
+}
+
 // Signed area in mm²; outer boundaries are positive, holes negative.
 export const area = (path) => ClipperLib.Clipper.Area(path) / (SCALE * SCALE);
 

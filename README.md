@@ -47,6 +47,7 @@ histogram). Each tone gets a texture, and the texture decides which board layers
 | Maze | branching traces on a grid, vias at dead ends, + mask opening; thicker where darker |
 | Copper grid | crosshatched copper (one net) + mask opening |
 | Copper area · mask open / under mask | solid copper zone |
+| Copper + via density / via field · mask open | exposed copper zone with via holes through it, denser where darker / an even grid; *Via spacing in copper* 0–1 goes from as close as the fab drills holes (0.25 mm of board between them) to a normal via pitch |
 | Via density | vias, denser where darker (error diffusion) |
 | Via rings / via field | rows of vias along the outline / an even via grid |
 | Silkscreen hatch | lines, thicker where darker |
@@ -134,11 +135,15 @@ The **Sheets** view in the Batch step arranges everything on boards to order. Ea
 come from the CSV (`print as is`, `print flipped`) or its name (`__x6+6flip`), and you can edit
 them on its card. Set **Prints of each sheet**, the number of copies you order of each sheet: with
 5 prints, a panel you need 6 of goes on twice. Pieces are nested by their real shape and turned in
-90° steps. Every piece sits in its own window of the frame (milled gap, frame web, milled gap) and
-hangs from it by one 5 mm tab per side, with mouse bites: five 0.6 mm unplated holes (JLCPCB's
+90° steps. The frame round the sheet has its own width at the sides (*Frame left and right*) and at
+the top and bottom (*Frame top and bottom*). Every piece sits in its own window of the frame (milled gap, frame web, milled gap) and
+hangs from it by 5 mm tabs, with mouse bites: five 0.6 mm unplated holes (JLCPCB's
 guidelines) set *Bites away from piece* (0.5 mm) off its edge, so breaking can't chip the piece; file
 the small nub flat. The defaults (1.6 mm milled gap, 2 mm frame web) keep pieces close; widen them in
-the Sheets panel for a sturdier frame. **Flipped pieces** are a *mirrored copy*
+the Sheets panel for a sturdier frame. *Tab width*, *Holes per tab*, *Hole size* and *Board between
+holes* set the tabs and their mouse bites (holes that don't fit across a tab are left off, and the status
+line says so). **Tabs** puts one tab on *half the sides* (the default: a
+rectangle hangs by two opposite sides, a triangle by its longest) or *one per side*. **Flipped pieces** are a *mirrored copy*
 of the as-is board (the same art, mirrored; parts keep their normal footprints at the mirrored spots)
 or *generated again* from the mirrored image (new art). Each flipped piece sits beside its
 twin as its mirror image, and the preview labels every piece with its ID (⇆ marks flipped ones).
@@ -165,6 +170,16 @@ holes' size, how far from the edge they sit and whether they take 3 or 4 corners
 an LPKF mill, 1.5 mm pin holes in 4 corners serve as its drilled fiducials). The cut file comes as a
 Gerber outline (`-cut.gm1`, for PCB milling software) with an alignment-marks layer, a pin drill
 file, DXF and SVG, all in the fab Gerbers' coordinates. *Sheet name on the frame* can be turned off.
+
+With *Mouse bites on tabs* on (the default), an uncut sheet keeps the milled layout with **Router
+bit** as the gap: the fab drills the mouse bites, and the cut lines stop at the tabs (with room for
+the bit's round end), so the router leaves every piece hanging in the sheet; snap them out after.
+The cut file then also has the bit's centre path (`-cut-route.gbr`, DXF layer ROUTE: route on the
+line, for CAM programs that can't put a tool beside an open line), the tabs and the bites. Small
+offcuts boxed in between pieces come free as the router goes round. With mouse bites off the router
+cuts each piece free, and pieces are *Space between pieces* apart (at least the bit). The preview shows
+what the bit cuts away as cut through (*Show the router's cut*), so you see the sheet as it comes off
+the mill; the cut SVG shows it too.
 
 **Save project** keeps the whole batch (its ZIP, counts, moved parts and sheet settings), and the
 app keeps your session in the browser, so a reload brings everything back.
@@ -209,4 +224,6 @@ puts them back.
 - [x] Component footprints as obstacles (auto-placed, draggable, pin escape)
 - [x] 3D viewer (Three.js)
 - [x] KiCad export (to edit the board and run KiCad's DRC)
+- [x] Batch ZIP → 3D models; sheets for a fab (frame, tabs, mouse bites, fiducials) or uncut with a router cut file
+- [x] Copper areas with via holes (density or even field)
 - [ ] Functional circuits routed in the art's style

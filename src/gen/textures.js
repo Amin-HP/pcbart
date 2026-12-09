@@ -135,8 +135,7 @@ export function isoLines(img, region, lo, hi, levels) {
 // Vias whose density follows the shading: a square grid one via pitch apart (so vias keep
 // clearance), with Floyd–Steinberg error diffusion deciding which grid points get a via.
 // Dark areas fill up, light areas get a sparse, even scatter.
-export function viaDensity(copper, p, shade, viaOk = () => true) {
-  const pitch = (p.viaDiameter + p.clearance) * p.viaSpacing;
+export function viaDensity(copper, p, shade, viaOk = () => true, pitch = (p.viaDiameter + p.clearance) * p.viaSpacing) {
   const inner = fromClip(offset(copper, -p.viaDiameter / 2, 'miter', 4));
   if (!inner.length) return [];
   const [x0, y0, x1, y1] = boundsOf(inner);
@@ -187,8 +186,7 @@ export function viaRings(copper, p, viaOk = () => true) {
 }
 
 // A staggered grid of vias filling the region.
-export function viaField(copper, p, viaOk = () => true) {
-  const pitch = (p.viaDiameter + p.clearance) * p.viaSpacing;
+export function viaField(copper, p, viaOk = () => true, pitch = (p.viaDiameter + p.clearance) * p.viaSpacing) {
   const inner = fromClip(offset(copper, -p.viaDiameter / 2, 'miter', 4));
   if (!inner.length) return [];
   const [x0, y0, x1, y1] = boundsOf(inner);

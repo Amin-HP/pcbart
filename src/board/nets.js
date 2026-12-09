@@ -3,7 +3,7 @@
 // of a maze, the lines of a copper grid); everything else gets a net of its own. KiCad's
 // DRC checks clearance between different nets, so this is what lets it tell the art's
 // intentional contacts from shorts.
-import { islands } from '../geom/clip.js';
+import { islands, pointInPolys } from '../geom/clip.js';
 
 // Mutates board: sets `net` on every track, via and pad, splits zones into islands (one
 // outline plus its holes, each its own net) and lists the names in `board.nets`.
@@ -43,6 +43,13 @@ export function assignNets(board) {
     }
   });
   vias.forEach((v, vi) => pads.forEach((pd, pi) => inPad(pd, v.x, v.y) && join(V0 + vi, P0 + pi)));
+  // A via inside a copper area is part of it (the via holes of a pour-vias tone).
+  zones.forEach((z, zi) => {
+    const q = z.polys[0];
+    const [x0, x1] = [Math.min(...q.map((p) => p[0])), Math.max(...q.map((p) => p[0]))];
+    const [y0, y1] = [Math.min(...q.map((p) => p[1])), Math.max(...q.map((p) => p[1]))];
+    vias.forEach((v, vi) => v.x >= x0 && v.x <= x1 && v.y >= y0 && v.y <= y1 && pointInPolys(v.x, v.y, z.polys) && join(V0 + vi, Z0 + zi));
+  });
 
   // Tracks the generator gave a shared net (grid lines, maze branches) connect where one
   // ends on the other: grid lines end on their border trace, maze branches at junctions.

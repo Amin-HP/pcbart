@@ -17,7 +17,7 @@ import { shadeOf, quantizeWidth, splitByWidth } from './shading.js';
 import { CopperIndex } from './copperIndex.js';
 import { assignNets } from '../board/nets.js';
 import { mulberry32 } from '../util/rng.js';
-import { EDGE_CLEARANCE, MIN_COPPER, RING_STYLES } from '../params.js';
+import { EDGE_CLEARANCE, MIN_COPPER, RING_STYLES, pourViaPitch } from '../params.js';
 
 // Tones parts may sit in (their traces flow or branch around the parts).
 export const PART_STYLES = ['traces', 'traces-masked', 'maze'];
@@ -476,6 +476,8 @@ function textureSide(sideData, q, { side, holes = [], keepouts = [], anchors = [
         break;
       }
       case 'pour':
+      case 'pour-vias':
+      case 'pour-via-field':
       case 'pour-masked': {
         // Copper narrower than a fab can etch goes (an opening, clipped to the area so it only
         // removes): a free-angle border pour left 0.05 mm hairlines up to 90 mm long along a
@@ -485,7 +487,12 @@ function textureSide(sideData, q, { side, holes = [], keepouts = [], anchors = [
         const h = MIN_COPPER / 2;
         copper = intersection(copper, offset(offset(copper, -h, 'round', 2, 0.005), h, 'round', 2, 0.005));
         copper = separatePieces(copper, q.clearance);
-        if (copper.length) zones.push({ layer: cu, polys: fromClip(copper), exposed: tone.style === 'pour' });
+        if (copper.length) zones.push({ layer: cu, polys: fromClip(copper), exposed: tone.style !== 'pour-masked' });
+        // Via holes through the gold: denser where the image is darker (as Via density) or an even
+        // field. Each via sits wholly inside the pour, so it is part of its copper (nets.js joins
+        // them) and may sit as close as the fab drills holes of one net (pourViaPitch).
+        if (tone.style === 'pour-vias') for (const v of viaDensity(copper, q, shade, viaOk, pourViaPitch(q))) vias.push(newVia(v, true));
+        if (tone.style === 'pour-via-field') for (const v of viaField(copper, q, viaOk, pourViaPitch(q))) vias.push(newVia(v, true));
         break;
       }
       case 'grid': {

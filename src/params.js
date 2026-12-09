@@ -26,6 +26,8 @@ export const STYLE_GROUPS = [
     ['maze', 'Maze · mask open'],
     ['grid', 'Copper grid · mask open'],
     ['pour', 'Copper area · mask open'],
+    ['pour-vias', 'Copper + via density · mask open'],
+    ['pour-via-field', 'Copper + via field · mask open'],
     ['pour-masked', 'Copper area · under mask'],
   ]],
   ['Vias', [
@@ -54,6 +56,8 @@ export const STYLE_COLORS = {
   traces: [220, 179, 92],
   'traces-masked': [74, 112, 190],
   pour: [240, 202, 112],
+  'pour-vias': [226, 184, 98],
+  'pour-via-field': [212, 172, 86],
   'pour-masked': [96, 134, 206],
   grid: [186, 146, 66],
   maze: [205, 160, 70],
@@ -72,6 +76,18 @@ export const STYLE_COLORS = {
 
 // Textures drawn with lines whose width follows the shading (light → dark widths).
 export const WIDTH_STYLES = ['traces', 'traces-masked', 'maze', 'silk-hatch'];
+
+// Copper areas with via holes through them. The holes are the area's own copper (one net), so
+// they may sit closer than vias of different nets: `pourViaSpacing` 0 puts them as close as the
+// fab drills holes of one net (SAME_NET_HOLE_GAP of board between them), 1 a normal via pitch
+// (pad + clearance, as the other via textures at 1×).
+export const POUR_VIA_STYLES = ['pour-vias', 'pour-via-field'];
+// JLCPCB's via-to-via clearance for the same net (capabilities, Dec 2026; 0.5 mm between nets).
+export const SAME_NET_HOLE_GAP = 0.254;
+export const pourViaPitch = (p) => {
+  const min = p.viaDrill + SAME_NET_HOLE_GAP, max = Math.max(min, p.viaDiameter + p.clearance);
+  return min + Math.min(1, Math.max(0, p.pourViaSpacing ?? 0.5)) * (max - min);
+};
 
 // Textures made of rings that follow the tone's shape: only their tracks can keep 0°/45°/90°
 // inside a free-angle shape (the other line textures are straight or on a grid anyway).
@@ -146,6 +162,7 @@ export const SCHEMA = [
       { key: 'mazeStraight', label: 'Maze straightness', type: 'range', min: 0, max: 1, step: 0.05, visibleIf: (s) => uses(s, ['maze']) },
       { key: 'mazeBreaks', label: 'Maze breaks', type: 'range', min: 0, max: 0.6, step: 0.01, visibleIf: (s) => uses(s, ['maze']) },
       { key: 'viaSpacing', label: 'Via spacing', type: 'range', min: 1, max: 4, step: 0.05, unit: '×', visibleIf: (s) => uses(s, ['via-rings', 'via-field', 'via-density']) },
+      { key: 'pourViaSpacing', label: 'Via spacing in copper', type: 'range', min: 0, max: 1, step: 0.05, visibleIf: (s) => uses(s, POUR_VIA_STYLES) },
     ],
   },
   {
@@ -280,6 +297,7 @@ export const DEFAULTS = {
   mazeStraight: 0.6,
   mazeBreaks: 0.12,
   viaSpacing: 1.2,
+  pourViaSpacing: 0.5,
   artWidth: 100,
   smooth: 0.4,
   minArea: 2,

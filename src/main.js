@@ -14,7 +14,7 @@ import { kicadFiles } from './export/kicad.js';
 import { zip } from './export/zip.js';
 import { download } from './export/download.js';
 import { readBatch, outputFiles, sheetsCsv } from './batch.js';
-import { planSheets, buildSheet, sheetUse, MARKS } from './gen/sheet.js';
+import { planSheets, buildSheet, sheetUse, MARKS, BITE } from './gen/sheet.js';
 import { mirrorBoard } from './gen/mirror.js';
 import { cutFiles } from './export/cutfile.js';
 import { saveSession, loadSession, toBase64, fromBase64 } from './session.js';
@@ -1159,10 +1159,12 @@ async function loadBatch(buffer, fileName, saved = null) {
   $('#batch-sheets').replaceChildren();
   $('#batch-panel').replaceChildren(...panels.map((p) => new Option(p.id, p.path)));
   if (saved) {
-    for (const [key, value] of Object.entries(saved.sheets ?? {})) if (key in sheetOptions) sheetControls.set(key, value);
+    // Before Dec 2026 one `rim` set the frame on all four sides.
+    const legacy = saved.sheets && 'rim' in saved.sheets && !('rimX' in saved.sheets) ? { rimX: saved.sheets.rim, rimY: saved.sheets.rim } : {};
+    for (const [key, value] of Object.entries({ ...saved.sheets, ...legacy })) if (key in sheetOptions) sheetControls.set(key, value);
   } else {
     // The sheet has to take the biggest piece, frame and milled gap included.
-    const room = Math.ceil(Math.max(...panels.map((p) => p.longest * batch.scale)) + 2 * (sheetOptions.rim + sheetOptions.gap) + 1);
+    const room = Math.ceil(Math.max(...panels.map((p) => p.longest * batch.scale)) + 2 * (Math.max(sheetOptions.rimX, sheetOptions.rimY) + sheetOptions.gap) + 1);
     for (const key of ['width', 'height']) sheetControls.set(key, Math.max(200, Math.ceil(room / 10) * 10));
   }
   const sized = panels.some((p) => p.widthMm);
@@ -1229,8 +1231,10 @@ $('#batch-scale').addEventListener('change', () => {
 // Laid out on demand: the Sheets view makes every board it needs (the flipped ones are
 // extra), nests them, and keeps the result until a setting or a count changes.
 const sheetOptions = {
-  width: 200, height: 200, gap: 1.6, web: 2, rim: 5, prints: 5, trim: true, pairs: true, labels: true, flipMode: 'mirror',
-  mouseBites: true, biteOffset: 0.5, cutting: 'fab', spacing: 3, pins: true, fiducials: false, sheetName: true,
+  width: 200, height: 200, gap: 1.6, web: 2, rimX: 5, rimY: 5, prints: 5, trim: true, pairs: true, labels: true, flipMode: 'mirror',
+  mouseBites: true, biteOffset: 0.5, cutting: 'fab', spacing: 3, bit: 2, tabs: 'half', pins: true, fiducials: false, sheetName: true, showCut: true,
+  // Tabs and mouse bites (sheet.js BITE): tab width, holes per tab, hole size, board between holes.
+  tabWidth: BITE.width, biteCount: BITE.count, biteDrill: BITE.drill, biteWeb: BITE.web,
   // Corner marks: how many corners, centres from the sheet's edge, sizes (sheet.js MARKS).
   markCorners: String(MARKS.corners), markInset: MARKS.inset, pinDrill: MARKS.pinDrill,
   fidDiameter: MARKS.fidDiameter, fidOpening: MARKS.fidOpening, fidStep: MARKS.fidStep,
@@ -1238,10 +1242,16 @@ const sheetOptions = {
 const markOptions = (o = sheetOptions) => ({
   corners: Number(o.markCorners), inset: o.markInset, pinDrill: o.pinDrill, fidDiameter: o.fidDiameter, fidOpening: o.fidOpening, fidStep: o.fidStep,
 });
+const biteOptions = (o = sheetOptions) => ({ width: o.tabWidth, count: o.biteCount, drill: o.biteDrill, web: o.biteWeb });
 const cutBySelf = () => sheetOptions.cutting === 'self';
-// What the nesting keeps between pieces: milled gap + frame web + milled gap, or (uncut) the
-// router's spacing, half on each side.
-const nestOptions = () => (cutBySelf() ? { ...sheetOptions, gap: sheetOptions.spacing / 2, web: 0 } : sheetOptions);
+// What the nesting keeps between pieces: milled gap + frame web + milled gap; uncut with tabs the
+// same with the router bit as the gap; uncut without, the router's spacing (never less than the
+// bit: its cut would reach the next piece), half on each side.
+const nestOptions = () => {
+  if (!cutBySelf()) return sheetOptions;
+  const { bit, spacing } = sheetOptions;
+  return sheetOptions.mouseBites ? { ...sheetOptions, gap: bit } : { ...sheetOptions, gap: Math.max(spacing, bit) / 2, web: 0 };
+};
 const sheetControls = buildControls(
   () => $('#sheet-controls'),
   [{
@@ -1265,12 +1275,26 @@ const sheetControls = buildControls(
         type: 'select',
         options: [['fab', 'Fab mills it'], ['self', 'Cut it yourself']],
       },
+      { key: 'mouseBites', label: 'Mouse bites on tabs', type: 'checkbox' },
       { key: 'gap', label: 'Milled gap', type: 'range', min: 1.2, max: 6, step: 0.1, unit: 'mm', visibleIf: (s) => s.cutting !== 'self' },
-      { key: 'web', label: 'Frame between pieces', type: 'range', min: 1.5, max: 10, step: 0.5, unit: 'mm', visibleIf: (s) => s.cutting !== 'self' },
-      { key: 'spacing', label: 'Space between pieces', type: 'range', min: 1, max: 10, step: 0.5, unit: 'mm', visibleIf: (s) => s.cutting === 'self' },
-      { key: 'rim', label: 'Frame around the sheet', type: 'range', min: 3, max: 20, step: 1, unit: 'mm' },
-      { key: 'mouseBites', label: 'Mouse bites on tabs', type: 'checkbox', visibleIf: (s) => s.cutting !== 'self' },
-      { key: 'biteOffset', label: 'Bites away from piece', type: 'range', min: 0, max: 1.5, step: 0.1, unit: 'mm', visibleIf: (s) => s.cutting !== 'self' && s.mouseBites },
+      { key: 'bit', label: 'Router bit', type: 'range', min: 0.8, max: 4, step: 0.1, unit: 'mm', visibleIf: (s) => s.cutting === 'self' },
+      { key: 'web', label: 'Frame between pieces', type: 'range', min: 1.5, max: 10, step: 0.5, unit: 'mm', visibleIf: (s) => s.cutting !== 'self' || s.mouseBites },
+      { key: 'spacing', label: 'Space between pieces', type: 'range', min: 1, max: 10, step: 0.5, unit: 'mm', visibleIf: (s) => s.cutting === 'self' && !s.mouseBites },
+      { key: 'rimX', label: 'Frame left and right', type: 'range', min: 3, max: 20, step: 0.5, unit: 'mm' },
+      { key: 'rimY', label: 'Frame top and bottom', type: 'range', min: 3, max: 20, step: 0.5, unit: 'mm' },
+      {
+        key: 'tabs',
+        label: 'Tabs',
+        type: 'select',
+        options: [['half', 'Half the sides'], ['sides', 'One per side']],
+        visibleIf: (s) => s.cutting !== 'self' || s.mouseBites,
+      },
+      { key: 'tabWidth', label: 'Tab width', type: 'range', min: 3, max: 12, step: 0.5, unit: 'mm', visibleIf: (s) => s.cutting !== 'self' || s.mouseBites },
+      { key: 'biteCount', label: 'Holes per tab', type: 'range', min: 2, max: 12, step: 1, visibleIf: (s) => s.mouseBites },
+      { key: 'biteDrill', label: 'Hole size', type: 'range', min: 0.5, max: 1.2, step: 0.05, unit: 'mm', visibleIf: (s) => s.mouseBites },
+      { key: 'biteWeb', label: 'Board between holes', type: 'range', min: 0.2, max: 1, step: 0.05, unit: 'mm', visibleIf: (s) => s.mouseBites },
+      { key: 'biteOffset', label: 'Bites away from piece', type: 'range', min: 0, max: 1.5, step: 0.1, unit: 'mm', visibleIf: (s) => s.mouseBites },
+      { key: 'showCut', label: 'Show the router’s cut (preview only)', type: 'checkbox', visibleIf: (s) => s.cutting === 'self' },
       { key: 'pins', label: 'Pin holes in the corners', type: 'checkbox', visibleIf: (s) => s.cutting === 'self' },
       { key: 'pinDrill', label: 'Pin hole size', type: 'range', min: 1, max: 6, step: 0.1, unit: 'mm', visibleIf: (s) => s.cutting === 'self' && s.pins },
       { key: 'fiducials', label: 'Fiducials', type: 'checkbox' },
@@ -1286,8 +1310,9 @@ const sheetControls = buildControls(
       { key: 'markInset', label: 'Marks from the edge', type: 'range', min: 1, max: 10, step: 0.1, unit: 'mm', visibleIf: (s) => s.fiducials || (s.cutting === 'self' && s.pins) },
       { key: 'fidStep', label: 'Fiducial beside pin hole', type: 'range', min: 2, max: 20, step: 0.5, unit: 'mm', visibleIf: (s) => s.fiducials && s.cutting === 'self' && s.pins },
       { key: 'sheetName', label: 'Sheet name on the frame', type: 'checkbox' },
-      { type: 'note', visibleIf: (s) => s.cutting !== 'self', text: 'Each piece sits in its own frame window, held by one 5 mm tab per side. Mouse bites: five 0.6 mm unplated holes per tab, set off the piece so breaking can’t chip it; file the small nub flat. JLCPCB recommends a 1.6–2 mm milled gap.' },
-      { type: 'note', visibleIf: (s) => s.cutting === 'self', text: 'The fab makes one plain rectangle (one design); you route the pieces out from the cut file (Gerber outline for PCB mills, DXF for routers). Space between pieces: at least your bit’s width. For an LPKF mill’s camera, 1.5 mm pin holes in 4 corners work as drilled fiducials. Cut FR4 with a router or waterjet, not a laser, and keep its dust out of your lungs.' },
+      { type: 'note', visibleIf: (s) => s.cutting !== 'self', text: 'Each piece sits in its own frame window, held by tabs: one per side, or half the sides (a rectangle by two opposite sides, a triangle by its longest). Mouse bites: a row of unplated holes per tab, set off the piece so breaking can’t chip it; file the small nub flat. JLCPCB recommends a 1.6–2 mm milled gap, tabs of 5 mm or more, 5–8 holes of 0.6 mm with 0.3–0.4 mm of board between them.' },
+      { type: 'note', visibleIf: (s) => s.cutting === 'self', text: 'The fab makes one plain rectangle (one design); you route the pieces out from the cut file (Gerber outline for PCB mills, DXF for routers). For an LPKF mill’s camera, 1.5 mm pin holes in 4 corners work as drilled fiducials. Cut FR4 with a router or waterjet, not a laser, and keep its dust out of your lungs.' },
+      { type: 'note', visibleIf: (s) => s.cutting === 'self' && s.mouseBites, text: 'With mouse bites the fab drills them, and the cut lines stop at the tabs, so the pieces stay in the sheet until you snap them out. Set Router bit to your bit’s diameter: the gaps leave room for its round end. Without mouse bites the router cuts each piece free; pieces are then Space between pieces apart, at least the bit. The preview shows what the bit cuts away.' },
       { type: 'note', visibleIf: (s) => s.fiducials || (s.cutting === 'self' && s.pins), text: 'Marks sit on the frame, their centres “Marks from the edge” in from both sides; with 3 corners the top-left one keeps the sheet name. Fiducials are bare copper dots in mask openings, for a camera to line the sheet up.' },
     ],
   }],
@@ -1348,9 +1373,10 @@ async function makeSheets(token) {
   }
   // A panel's flipped version is its as-is version's twin.
   for (const item of items) if (!item.flipped) item.twin = items.find((o) => o.flipped && o.panel === item.panel);
-  const { labels: _labels, ...layout } = sheetOptions; // labels only change the preview
-  if (cutBySelf()) Object.assign(layout, { gap: null, web: null, mouseBites: null, biteOffset: null });
-  else Object.assign(layout, { spacing: null, pins: null });
+  const { labels: _labels, showCut: _showCut, ...layout } = sheetOptions; // labels and the cut only change the preview
+  if (!cutBySelf()) Object.assign(layout, { spacing: null, bit: null, pins: null });
+  else if (sheetOptions.mouseBites) Object.assign(layout, { gap: null, spacing: null });
+  else Object.assign(layout, { gap: null, web: null, bit: null, tabs: null, biteOffset: null });
   const key = JSON.stringify([items.map((i) => [i.key, i.need, i.boardKey]), layout]);
   if (batch.sheets?.key === key) return batch.sheets;
   setStatus('Arranging pieces on sheets…', false);
@@ -1365,8 +1391,8 @@ async function makeSheets(token) {
     // The name in the top-left corner of the frame (silkscreen); some want a blank frame.
     const label = sheetOptions.sheetName ? `${batch.name} sheet ${s + 1} of ${plan.sheets.length}` : '';
     const size = { width, height };
-    const { gap, rim, mouseBites, biteOffset, cutting, pins, fiducials } = nestOptions();
-    const board = buildSheet(placements, { ...size, gap, rim, mouseBites, biteOffset, cutting, pins, fiducials, marks: markOptions() }, label);
+    const { gap, rimX, rimY, mouseBites, biteOffset, cutting, pins, fiducials, tabs, bit } = nestOptions();
+    const board = buildSheet(placements, { ...size, gap, rimX, rimY, mouseBites, biteOffset, cutting, pins, fiducials, tabs, bit, bites: biteOptions(), marks: markOptions() }, label);
     sheets.push({ placements, ...size, board, use: sheetUse(placements, size) });
   }
   const options = { ...sheetOptions };
@@ -1389,7 +1415,7 @@ async function refreshSheets() {
   const layers = { ...view.layers, source: false, shape: false };
   const cards = [];
   for (const [s, sheet] of out.sheets.entries()) {
-    const look = JSON.stringify([state.maskColor, state.finish, layers, sheetOptions.labels]);
+    const look = JSON.stringify([state.maskColor, state.finish, layers, sheetOptions.labels, sheetOptions.showCut]);
     if (sheet.url && sheet.look === look) {
       cards.push(sheet.card);
       continue;
@@ -1399,7 +1425,8 @@ async function refreshSheets() {
     if (token !== batch.token) return;
     const { board } = sheet;
     const k = Math.min(1800 / board.width, 1800 / board.height);
-    let svg = renderSVG(board, { mode: 'real', layers, finish: state.finish, maskColor: state.maskColor, forExport: true, side: 'top', mirror: false, pixelSize: [Math.round(board.width * k), Math.round(board.height * k)] });
+    // The router's cut shows as cut through (preview only; the sheet's files never have it).
+    let svg = renderSVG(sheetOptions.showCut ? board : { ...board, milled: null }, { mode: 'real', layers, finish: state.finish, maskColor: state.maskColor, forExport: true, side: 'top', mirror: false, pixelSize: [Math.round(board.width * k), Math.round(board.height * k)] });
     if (sheetOptions.labels) svg = svg.replace(/<\/svg>\s*$/, `${pieceLabels(sheet.placements)}</svg>`);
     URL.revokeObjectURL(sheet.url);
     sheet.url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
@@ -1502,17 +1529,24 @@ ${options.cutting === 'self' ? `The sheets are NOT cut by the fab: each is one p
 which a fab counts as a single design. Cut the pieces out yourself from the -cut.gm1 (Gerber) or
 -cut.dxf file. The DXF layers:
   CUT_INSIDE    cut-outs inside pieces: cut these first, while the piece is still held
-  CUT_OUTSIDE   each piece's outer edge: put the tool outside the line
+  CUT_OUTSIDE   each piece's outer edge: put the tool outside the line${options.mouseBites ? `
+  ROUTE         the same cut as the path of a ${options.bit} mm bit's centre: route on the line
+  TABS          what holds each piece in the sheet: the cut lines stop there
+  BITES         the mouse bites the fab drilled (${options.biteDrill} mm, in the -NPTH.drl file too)` : ''}
   SHEET         the board's edge
   PINS          ${options.pins ? `${options.pinDrill} mm unplated holes in ${options.markCorners} corners, to pin the sheet to the bed` : 'none on these sheets'}
   FIDUCIALS     ${options.fiducials ? 'the copper marks, for a camera' : 'none on these sheets'}
 (Each sheet's -cut-README.txt lists the exact positions.)
-Units are mm, origin at the sheet's bottom-left corner (DXF R12). Pieces are ${options.spacing} mm apart,
-so the bit must be ${options.spacing} mm or thinner. Copper stays 0.3 mm inside every cut line.
+Units are mm, origin at the sheet's bottom-left corner (DXF R12). ${options.mouseBites
+  ? `Each piece hangs in the sheet by ${options.tabWidth} mm
+tabs (${options.tabs === 'half' ? 'on half its sides' : 'one per side'}) with mouse bites; the cut lines stop at them, with room for a
+${options.bit} mm bit's round end. Route, then bend the pieces out and file the nubs flat.`
+  : `Pieces are ${Math.max(options.spacing, options.bit)} mm apart,
+for a ${options.bit} mm bit (ROUTE is its centre).`} Copper stays 0.3 mm inside every cut line.
 Use a router or waterjet, not a laser (FR4 chars and gives off toxic fumes), and wear a mask:
 glass-fibre dust is bad for the lungs.
-` : `Each piece sits in its own window of the frame and hangs from it by one 5 mm tab per side.
-The tabs have mouse bites: five 0.6 mm unplated holes (the -NPTH.drl file), set a little off
+` : `Each piece sits in its own window of the frame and hangs from it by ${options.tabWidth} mm tabs (${options.tabs === 'half' ? 'on half its sides' : 'one per side'}).
+The tabs have mouse bites: ${options.biteCount} unplated holes of ${options.biteDrill} mm (the -NPTH.drl file), set a little off
 the piece so breaking can't chip its edge. Bend each tab to break it, then file the small nub
 left on the piece flat.
 
