@@ -1,229 +1,251 @@
 # PCB Art
 
-Turns an image into circuit-board artwork: traces, vias and solder mask that follow the
-shape in the picture. The output is a board model in millimetres, built so it can later
-be exported to KiCad and manufactured.
+**Turn an image into circuit-board artwork you can actually manufacture.** PCB Art draws your
+picture with copper traces, vias, solder mask and silkscreen, keeps every gap a fab needs, and
+exports Gerbers, a KiCad project and a 3D model.
 
-## Run
+[![CI](https://github.com/Amin-HP/pcbart/actions/workflows/ci.yml/badge.svg)](https://github.com/Amin-HP/pcbart/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
+
+### [▶ Open PCB Art in your browser](https://amin-hp.github.io/pcbart/)
+
+Everything runs on your own computer, in the browser: no account, no upload, no install.
+
+![A cat drawing becomes a black circuit board with gold traces wrapped around real chip footprints, shown flat and in 3D](docs/images/hero.webp)
+
+## What it does
+
+- **Image → board.** Open a PNG/JPG (or a built-in sample). The picture is split into tones
+  (by brightness or by colour), and each tone gets its own texture: gold traces, traces under
+  the mask, mazes, copper grids, via fields, silkscreen hatching, halftone dots and more.
+- **Follows the shading.** Inside a tone, darker means thicker traces, bigger or denser dots
+  and more hatch lines, so gradients and shadows survive the trip into copper.
+- **Real parts.** Chips, transistors, resistors, capacitors and crystals are placed inside the art
+  with real footprints and pin escapes; the traces wrap around them. Drag to move,
+  double-click to rotate.
+- **Manufacturable by construction.** Traces stay on 0°/45°/90°, unconnected copper always keeps
+  its clearance, copper keeps 0.3 mm from the board edge, and every piece of copper has a net.
+  Defaults pass JLCPCB's limits for exposed gold traces, and the status line warns when a
+  setting doesn't.
+- **Any board shape.** A rectangle, the outline of the art, or exactly a transparent PNG's
+  shape, cut-outs and sharp corners included.
+- **Exports:** Gerber + Excellon ZIP for any fab, a KiCad 8 project with nets and design rules,
+  a 3D model (GLB), SVG and JSON.
+- **Batch and sheets:** turn a ZIP of images into boards with one look, then nest them on
+  panels with frames, tabs and mouse bites to order, or as one uncut sheet with a cut file for
+  your own CNC router or PCB mill.
+
+## Quick start
+
+**In the browser:** open **[amin-hp.github.io/pcbart](https://amin-hp.github.io/pcbart/)**. The *Colour
+orbs* sample loads; press **Continue to board →** to see it as a board.
+
+**Locally** (needs [Node.js](https://nodejs.org/) 20.19+ or 22.12+):
 
 ```sh
+git clone https://github.com/Amin-HP/pcbart.git
+cd pcbart
 npm install
-npm run dev        # http://localhost:5173
-npm run check      # headless DRC-style check over many boards (run after generator changes)
+npm run dev        # → http://localhost:5173
 ```
 
-Working with Claude Code? Start with [CLAUDE.md](CLAUDE.md): architecture, the rules that keep
-boards manufacturable, how to verify changes, and the roadmap.
+`npm run build` makes a static site in `dist/` that you can host anywhere.
 
-The app has two steps:
+## How to use it
 
-1. **Image & tones**: choose **1 layer** (art on top) or **2 layers** (art on both sides, one
-   image per side), load the image(s) (**Open image…**, drag and drop, or a sample) and set
-   up each side's tone layers, with the original and the tone map side by side.
-2. **Board**: traces, components, vias, board outline and finish, in 2D or 3D; switch between
-   the top and bottom side on two-layer boards. Drag parts to move them; double-click to
-   rotate. The outline can be a rectangle, follow the art (top shape, bottom shape, or the
-   union of both, grown by a margin), or **follow transparency**: the board is exactly the
-   PNG's opaque area, with its sharp corners and cut-outs and no margin. *Art inset* keeps
-   the art that far from the edge; copper always stays 0.3 mm from it, as fabs require.
+### 1 · Image & tones
 
-On two-layer boards the bottom image is mirrored so it reads correctly when the board is
-turned over. Vias go through the board, so each side's copper keeps clearance from every
-via, and the bottom's vias only go where the top has no copper. Where a bottom trace passes
-over a via that ends a top trace, it runs into that via and connects the two sides
-(*Bottom traces connect to top vias*, on by default). *Mirror image* flips a side's image
-left to right.
+![The image step: the original image beside its tone map, with a texture chosen for each tone](docs/images/app-image.webp)
 
-**Save project** writes one `.pcbart.json` file with the image, every setting and moved
-parts; **Open project** (or dropping that file on the app) restores it exactly.
+Open an image (**Open image…**, drag and drop, or **Samples…**). The picture is split into up to
+ten **tone layers**, darkest first, and the tone map on the right shows which texture each part
+of the image will get.
 
-The image is split into up to four **tone layers** (darkest first; *Auto thresholds* picks them from the
-histogram). Each tone gets a texture, and the texture decides which board layers it uses:
+- **Tones by brightness** (default): *Auto thresholds* picks the splits from the histogram;
+  move a threshold to set it yourself.
+- **Tones by colour:** each tone has a colour. Set it with the colour box, or press **Pick** and
+  click the original. Every pixel joins the tone with the nearest colour, so two colours that
+  are equally bright (gold and teal) can still get different textures. *Auto colours* finds the
+  image's main colours and leaves out a plain background.
+- Each tone's card sets its **texture** and, for line textures, the width in light and dark areas.
+  *Shape: 0°/45°/90° only* straightens the tone's shape to PCB angles; turn it off to follow the
+  image's own angles, for example a border along a slanted edge. *Tracks: 0°/45°/90° only* then
+  keeps the traces inside it at PCB angles.
 
-| Texture | Layers |
+### 2 · Board
+
+![The board step: the generated board in the realistic 2D view, with settings for traces, components and vias](docs/images/app-board.webp)
+
+Press **Continue to board →**. Here you set the traces (clearance, segment length, breaks), the
+**components** (pick footprints and counts: QFN, TQFP, SOIC, SOT-23, crystal, 0603/0805
+resistors and capacitors), vias, the **board outline**, mask colour and surface finish.
+
+Settings don't regenerate on every change, because big images take a few seconds: **Update**
+lights up when the board is out of date (or press Ctrl/⌘+Enter). Undo and redo cover every
+setting, image and moved part.
+
+The view shows the board as it will look (**Realistic**) or as CAD layers (**Layers**), with
+chips to show or hide substrate, copper, mask, silkscreen, holes, parts and the source image.
+The **3D** tab shows the board with real thickness, drill holes and parts:
+
+![The same board in the 3D view: blue mask, gold traces and chips](docs/images/app-3d.webp)
+
+### 3 · Export
+
+| Export | What you get |
+|---|---|
+| **Gerber** | A ZIP for PCB fabs (JLCPCB, PCBWay, OSH Park…): copper, mask, silkscreen, paste, outline and drill files |
+| **KiCad** | A KiCad 8 project (`.kicad_pcb`, `.kicad_pro`, `.kicad_dru`) to keep editing and run KiCad's DRC |
+| **3D model** | The board as a binary glTF (`.glb`) at real size, for Blender, 3D viewers and renders |
+| **SVG** | The artwork of the side shown, at real size |
+| **JSON** | The board model and all settings |
+
+**Save project** writes one `.pcbart.json` file holding the image, every setting and moved parts;
+**Open project** (or dropping the file on the app) restores it exactly. The app also keeps your
+session in the browser, so a reload brings your work back.
+
+## Textures
+
+Each tone gets one texture, and the texture decides which board layers it uses. All of these
+follow the image's shading; here every one is drawn on the same shaded sphere:
+
+![Eighteen textures on the same shaded sphere: traces, maze, copper grid, copper areas, via patterns, bare board and six silkscreen textures](docs/images/textures.webp)
+
+| Texture | Board layers |
 |---|---|
 | Traces · mask open | copper + mask opening (gold traces), thicker where darker |
-| Traces · under mask | copper under mask (a lighter shade of the mask colour), thicker where darker |
-| Maze | branching traces on a grid, vias at dead ends, + mask opening; thicker where darker |
+| Traces · under mask | copper under the mask (shows as a lighter shade of the mask), thicker where darker |
+| Maze | branching traces on a grid with vias at dead ends, + mask opening |
 | Copper grid | crosshatched copper (one net) + mask opening |
-| Copper area · mask open / under mask | solid copper zone |
-| Copper + via density / via field · mask open | exposed copper zone with via holes through it, denser where darker / an even grid; *Via spacing in copper* 0–1 goes from as close as the fab drills holes (0.25 mm of board between them) to a normal via pitch |
-| Via density | vias, denser where darker (error diffusion) |
-| Via rings / via field | rows of vias along the outline / an even via grid |
-| Silkscreen hatch | lines, thicker where darker |
-| Silkscreen crosshatch | more line directions where darker |
-| Silkscreen halftone dots / stipple | bigger dots / more dots where darker |
-| Silkscreen contour lines / outline rings | lines of equal brightness (topographic) / rings along the outline |
-| Bare board window | mask opening with no copper (FR4 shows) |
+| Copper area · mask open / under mask | a solid copper zone |
+| Copper + via density / via field | exposed copper with via holes through it: denser where darker, or an even grid |
+| Via density / via field / via rings | vias denser where darker / an even grid / rows along the outline |
+| Bare board window | a mask opening with no copper, so the board material shows |
+| Silkscreen hatch, crosshatch | lines thicker where darker / more line directions where darker |
+| Silkscreen halftone, stipple | bigger dots / more dots where darker |
+| Silkscreen contour lines, outline rings | lines of equal brightness (topographic) / rings along the outline |
 
-Thresholds are found automatically (*Auto thresholds*); each tone's card sets its
-texture and, for line textures, the width in light and in dark areas. **Shape: 0°/45°/90° only**
-(on by default) straightens the tone's shape to PCB angles; turn it off to keep the image's own
-angles, e.g. for a copper border along a slanted edge. With the shape free, **Tracks: 0°/45°/90°
-only** keeps the traces inside it at PCB angles, laid out like a snapped tone's (rings with breaks and
-vias), inside the image's shape: long runs with 45° turns, and a short jog where a run would leave the shape. For
-the cleanest octagon look on curves, keep the shape rule on; a free shape is for edges that must follow the image. Along a shaped board outline they follow the
-outline, as before. A free tone keeps all of its own pixels: a snapped neighbour gives way to it instead of bending over
-it. Two-layer boards are coming soon.
+## Examples
 
-**Components** come from a part list you build in the board step: pick a footprint (QFN,
-TQFP, SOIC, SOT-23, crystal, 0603/0805 resistors and capacitors) and how many, with
-*+ Add component* for more rows. They are placed automatically inside the art (chips
-first); drag a part to move it.
+The four built-in samples, each with a different mask colour:
 
-The **3D** tab shows the board with real thickness, drill holes and parts; exposed copper
-is metallic, everything else is mask. *Components* in the toolbar shows or hides the parts;
-*Place components* in the sidebar turns them off entirely.
+![Four samples and their boards: a cat on black, gradient text on green, a sunset on purple and colour orbs on blue](docs/images/examples.webp)
 
-## Manufacturing
+## Ordering a board
 
-**Export → Gerber** downloads a ZIP that PCB factories (JLCPCB, PCBWay, OSH Park…) accept:
+**Export → Gerber** gives a ZIP that fabs accept as it is:
 
 | File | Layer |
 |---|---|
-| `*-F_Cu.gtl` / `*-B_Cu.gbl` | top copper / bottom copper (bottom art, or only via lands) |
-| `*-F_Mask.gts` / `*-B_Mask.gbs` | top / bottom mask openings |
-| `*-F_Silkscreen.gto` / `*-B_Silkscreen.gbo` | silkscreen (bottom on two-layer boards); text is plotted with a built-in stroke font |
+| `*-F_Cu.gtl` / `*-B_Cu.gbl` | top / bottom copper |
+| `*-F_Mask.gts` / `*-B_Mask.gbs` | top / bottom solder mask openings |
+| `*-F_Silkscreen.gto` / `*-B_Silkscreen.gbo` | silkscreen; text is plotted with a built-in stroke font |
 | `*-F_Paste.gtp` | paste stencil for the part pads |
 | `*-Edge_Cuts.gm1` | board outline |
-| `*-PTH.drl` | plated holes (Excellon, metric) |
+| `*-PTH.drl` / `*-NPTH.drl` | plated / unplated holes (Excellon, metric) |
 
-Gerbers are RS-274X with X2 attributes, 4.6 mm format. Order a 2-layer, 1.6 mm board; choose
-ENIG for gold exposed copper and pick the mask colour you designed with.
+Gerbers are RS-274X with X2 attributes. Order a **2-layer, 1.6 mm** board, choose **ENIG** so
+exposed copper comes out gold and flat, and pick the mask colour you designed with.
 
-JLCPCB's limits (Dec 2026): traces under mask 0.10 mm wide and apart at the least (0.15 is safer), but
-**traces left bare by the mask (gold) at least 0.25 mm wide and 0.25 mm apart, ENIG only**. The status
-line warns when a setting is below these. The defaults (0.25 mm clearance, 0.25–0.45 mm traces, 0.3 mm
-via drill in a 0.6 mm pad, 0.15 mm silkscreen) pass.
+**Fab limits** (JLCPCB, checked Dec 2026): traces under the mask can be 0.10 mm wide and apart,
+but **traces the mask leaves bare need at least 0.25 mm width and spacing, with ENIG** (HASL can
+short them). The defaults (0.25 mm clearance, 0.25–0.45 mm traces, 0.3 mm vias in 0.6 mm pads,
+0.15 mm silkscreen) pass, and the status line warns when a setting doesn't. Other fabs have
+similar rules; check theirs.
 
-**Export → KiCad** downloads a KiCad 8 project (`.kicad_pcb`, `.kicad_pro`, `.kicad_dru`) to
-edit the board and run KiCad's DRC. Every piece of copper has a net (touching copper shares
-one), footprints are real footprints with pads, copper areas are zones (press **B** to fill
-them), and the net class and design rules come from the board's settings. Art traces end in
-the open on purpose, so the project tells the DRC to ignore dangling tracks and vias.
+**KiCad:** every piece of copper has a net (touching copper shares one), footprints are real
+footprints with pads, copper areas are zones (press **B** to fill them), and the net class and
+rules come from the board's settings. Art traces end in the open on purpose, so the project
+tells KiCad's DRC to ignore dangling tracks and vias.
 
-**Export → 3D model** downloads the board as the 3D view shows it (painted faces, drill holes and,
-if *Components* is on, the parts) as a binary glTF file (`.glb`) at real size, for Blender,
-Windows 3D Viewer, online glTF viewers and renders. It is a picture model, not a mechanical one:
-use KiCad's STEP export for enclosure CAD.
+> **Before you pay for boards:** the Gerbers pass the app's own design checks, and
+> `scripts/render_gerbers.py` can check them with an independent parser, but always look at the
+> files in your fab's online viewer before ordering. If you
+> order a board, a photo in an issue is very welcome. See [Status](#status).
 
-## Tones by colour
+## Batch and sheets
 
-Tones can come from brightness (thresholds) or from colour. With **Tones by → Colour**, each tone
-card has a colour: set it with the colour box, or press **Pick** and click the original image. Every
-pixel joins the tone with the nearest colour, so two colours that are equally bright (gold and
-teal) can get different textures. **Colour match** is how far a pixel may be from every tone's
-colour and still get art; a larger value covers more. **Auto colours** finds the image's main
-colours (leaving out a plain background) until you set one yourself; in a batch it looks at all
-panels together.
+The **Batch** step takes a ZIP of images (optionally with a CSV of IDs, sizes and counts) and
+makes every panel with the same settings: export them all as 3D models, or open **Sheets** to nest
+them by their real shape on panels to order. Each piece sits in its own frame window and hangs by
+tabs with mouse bites; flipped copies sit beside their twin. To avoid per-design fees, a sheet can
+also go to the fab as one plain rectangle with a DXF/SVG/Gerber cut file for your own router.
 
-## Batch
+![A sheet: eight pieces nested in their frame windows, each flipped piece beside its twin](docs/images/sheets.webp)
 
-The **Batch** step turns a whole ZIP of PNGs into 3D models with one set of settings. Open a ZIP of
-PNGs (with a CSV if you have one) and all panels appear together, drawn as boards. Click one to
-tune it in the normal steps; every panel gets the same settings. **Export all as 3D (ZIP)** gives
-back the same ZIP, every file byte for byte under its own name, with a `.glb` named after each
-image next to it.
+All the details (CSV columns, counts, tabs and mouse bites, frame, fiducials, cut files, what to
+upload) are in **[docs/batch-and-sheets.md](docs/batch-and-sheets.md)**.
 
-A CSV needs a `file` column; `id`, `piece` (or `place`) and `width cm` (or `width mm`) are used when
-they are there. With a width, a panel is made at that real size, so traces match across panels;
-*Panel size* scales them all. Without one, panels use the *Image width* setting.
+## Status
 
-### Sheets
+PCB Art is young and under active development. What to know:
 
-The **Sheets** view in the Batch step arranges everything on boards to order. Each panel's counts
-come from the CSV (`print as is`, `print flipped`) or its name (`__x6+6flip`), and you can edit
-them on its card. Set **Prints of each sheet**, the number of copies you order of each sheet: with
-5 prints, a panel you need 6 of goes on twice. Pieces are nested by their real shape and turned in
-90° steps. The frame round the sheet has its own width at the sides (*Frame left and right*) and at
-the top and bottom (*Frame top and bottom*). Every piece sits in its own window of the frame (milled gap, frame web, milled gap) and
-hangs from it by 5 mm tabs, with mouse bites: five 0.6 mm unplated holes (JLCPCB's
-guidelines) set *Bites away from piece* (0.5 mm) off its edge, so breaking can't chip the piece; file
-the small nub flat. The defaults (1.6 mm milled gap, 2 mm frame web) keep pieces close; widen them in
-the Sheets panel for a sturdier frame. *Tab width*, *Holes per tab*, *Hole size* and *Board between
-holes* set the tabs and their mouse bites (holes that don't fit across a tab are left off, and the status
-line says so). **Tabs** puts one tab on *half the sides* (the default: a
-rectangle hangs by two opposite sides, a triangle by its longest) or *one per side*. **Flipped pieces** are a *mirrored copy*
-of the as-is board (the same art, mirrored; parts keep their normal footprints at the mirrored spots)
-or *generated again* from the mirrored image (new art). Each flipped piece sits beside its
-twin as its mirror image, and the preview labels every piece with its ID (⇆ marks flipped ones).
-
-**Export sheets (ZIP)** gives, per sheet, a Gerber ZIP ready to upload, a KiCad project and an SVG,
-plus `sheets.csv` listing where every piece went. Flipped pieces are generated from the mirrored
-image, so they are not exact mirrors. Pieces narrower than 2 mm can't be milled and are left out;
-the status line lists them. Copper near the mouse bites is trimmed back if they sit close enough to need it. With
-*Mouse bites on tabs* off, tabs are solid: cut them with snips or a saw.
-
-To order, press **Gerber ZIP** on a sheet's card and upload that file as it is (or upload the
-`…-sheet-N-gerbers.zip` files inside the sheets ZIP). Don't upload the sheets ZIP itself: it holds other
-ZIPs, and the fab finds no Gerbers in it. Check the
-quote first: JLCPCB counts every piece that can be cut apart as a separate design and charges for
-each one, and a sheet full of different panels can have dozens.
-
-To avoid that fee, set **Cutting** to *Cut it yourself*: the fab gets one plain rectangle with all
-the art (one design), and each sheet card gets a **Cut file** button: the pieces' outlines as DXF
-and SVG for your own CNC router or waterjet (not a laser: FR4 chars and gives off toxic fumes).
-Pieces sit *Space between pieces* apart (at least your bit's width), and three 3 mm pin holes in
-the corners help line the sheet up on the bed. **Fiducials** adds 1 mm copper marks in 2 mm
-mask openings on the frame, for machines that align the sheet with a camera. Their size, the pin
-holes' size, how far from the edge they sit and whether they take 3 or 4 corners are settings (for
-an LPKF mill, 1.5 mm pin holes in 4 corners serve as its drilled fiducials). The cut file comes as a
-Gerber outline (`-cut.gm1`, for PCB milling software) with an alignment-marks layer, a pin drill
-file, DXF and SVG, all in the fab Gerbers' coordinates. *Sheet name on the frame* can be turned off.
-
-With *Mouse bites on tabs* on (the default), an uncut sheet keeps the milled layout with **Router
-bit** as the gap: the fab drills the mouse bites, and the cut lines stop at the tabs (with room for
-the bit's round end), so the router leaves every piece hanging in the sheet; snap them out after.
-The cut file then also has the bit's centre path (`-cut-route.gbr`, DXF layer ROUTE: route on the
-line, for CAM programs that can't put a tool beside an open line), the tabs and the bites. Small
-offcuts boxed in between pieces come free as the router goes round. With mouse bites off the router
-cuts each piece free, and pieces are *Space between pieces* apart (at least the bit). The preview shows
-what the bit cuts away as cut through (*Show the router's cut*), so you see the sheet as it comes off
-the mill; the cut SVG shows it too.
-
-**Save project** keeps the whole batch (its ZIP, counts, moved parts and sheet settings), and the
-app keeps your session in the browser, so a reload brings everything back.
+- **One art layer for now.** The generator can put art on both sides, but in the app *2 layers*
+  is marked *Soon* while the single-layer experience is finished. Components are top-side only.
+- **Fabrication isn't proven by a real order yet.** Gerbers are checked by the app's own DRC
+  and parse with an independent reader ([pygerber](https://github.com/Argmaster/pygerber), see
+  `scripts/render_gerbers.py`), but no board from this version has been ordered yet.
+- **The KiCad export hasn't been opened in a real KiCad yet**: it is written to KiCad 8's file
+  format and checked by parsing it back, but reports from KiCad users are wanted.
+- Generation runs in the browser's main thread, so very large images take a few seconds.
 
 ## How it works
 
 ```
-image ─► grayscale + blur ─► tone thresholds ─► marching-squares outline per tone
-      ─► smoothing (open/close) ─► 0°/45°/90° snapping ─► tone regions
-      ─► component placement (keep-out boxes cut out of the shape, pin escape stubs/vias)
-      ─► inward offset rings, one trace pitch apart (contour-parallel fill)
-      ─► breaks + vias with keep-out ─► other tone textures ─► clearance repair ─► board model (mm)
-      ─► 2D SVG view (realistic / layers) · 3D view (Three.js) · SVG, GLB & JSON export
+image ─► grayscale / colour labels ─► tone thresholds ─► marching-squares outline per tone
+      ─► smoothing ─► 0°/45°/90° snapping ─► tone regions (darkest first)
+      ─► board outline ─► component placement (keep-outs, pin escape)
+      ─► per-tone texture (contour-parallel traces with breaks and vias, mazes, grids, vias, silkscreen…)
+      ─► clearance repair ─► shading (line widths) ─► nets ─► board model (mm)
+      ─► 2D SVG view · 3D view (Three.js) · Gerber · KiCad · GLB · SVG · JSON
 ```
 
 | Folder | What lives there |
 |---|---|
-| `src/image/` | loading, grayscale/blur/Otsu, marching squares |
-| `src/geom/` | Clipper wrapper, polyline maths, octilinear snapping |
-| `src/gen/` | the generator pipeline, fill styles, component placement, clearance repair |
-| `src/board/` | colours, footprint library and the [board model](src/board/model.md) |
-| `src/render/` | SVG renderer, part drawings, pan/zoom/drag viewer, 3D viewer |
+| `src/image/` | loading, grayscale/blur, tone thresholds, colour tones (CIELAB), marching squares |
+| `src/geom/` | Clipper wrapper, polyline maths, octilinear snapping and fitting |
+| `src/gen/` | the generator: pipeline, textures, shading, components, clearance repair, sheets |
+| `src/board/` | the [board model](src/board/model.md), nets, footprint library, stroke font, colours |
+| `src/render/` | SVG renderer, part drawings, pan/zoom viewer, 3D viewer |
+| `src/export/` | Gerber, KiCad, GLB, cut files, ZIP |
 
-The generator never draws anything; renderers and exporters only read the board model.
+The generator never draws; renderers and exporters only read the board model. All geometry is in
+millimetres with Y pointing down, like KiCad. Every random choice goes through a seeded generator,
+so a project reproduces its board exactly.
 
-Every board keeps `clearance` between unconnected copper: rings are offset step by step and
-thin necks are opened, and a final repair pass cuts back any art trace that still comes too
-close to other copper. Component fan-out is never cut.
+## Development
 
-In the viewer, drag a part to move it and double-click it to rotate; *Reset moved parts*
-puts them back.
+```sh
+npm run dev          # dev server with hot reload
+npm run check        # headless DRC-style regression check over many boards (~5 s)
+npm run build        # production build into dist/
+npm run docs:images  # with the dev server running: regenerate the pictures in docs/images
+```
+
+`npm run check` generates one- and two-layer boards across sizes, textures and outlines and
+verifies clearance, nets, edge clearance, the KiCad export, batch ZIPs and sheets. Run it after
+any change in `src/gen` or `src/geom`; CI runs it on every push and pull request.
+
+The stack is deliberately small: plain JavaScript ES modules, [Vite](https://vite.dev/),
+[clipper-lib](https://www.npmjs.com/package/clipper-lib) for polygon operations and
+[three.js](https://threejs.org/) for the 3D view. No framework, no TypeScript.
+
+**[CLAUDE.md](CLAUDE.md)** is the in-depth developer guide (written for Claude Code, but meant for
+any contributor): architecture, the invariants that keep boards manufacturable and why each one
+exists, how to verify UI changes, and fab details. Start with **[CONTRIBUTING.md](CONTRIBUTING.md)**.
 
 ## Roadmap
 
-- [x] Image → contour-parallel traces with vias, 2D viewer, SVG export
-- [x] Tone layers with a texture per tone (exposed/covered traces, copper areas, copper grid, silkscreen hatch/contours/halftone, bare board)
-- [x] Maze, via-ring and via-field textures
-- [x] Two-step workflow (image & tones → board), save/open project
-- [x] Two layers: an image per side; outline from top, bottom or union shape
-- [x] Gerber + Excellon export
-- [ ] More fill styles (flow-following buses)
-- [x] Component footprints as obstacles (auto-placed, draggable, pin escape)
-- [x] 3D viewer (Three.js)
-- [x] KiCad export (to edit the board and run KiCad's DRC)
-- [x] Batch ZIP → 3D models; sheets for a fab (frame, tabs, mouse bites, fiducials) or uncut with a router cut file
-- [x] Copper areas with via holes (density or even field)
-- [ ] Functional circuits routed in the art's style
+- [x] Image → octilinear traces with vias, tone layers with a texture per tone, shading
+- [x] Components with real footprints, pin escape and clearance repair
+- [x] Gerber + Excellon, KiCad 8 project, 3D model (GLB), SVG export
+- [x] Tones by colour, free-angle shapes, follow-transparency outline
+- [x] Batch ZIP → boards and 3D models; fab-ready sheets and uncut sheets with cut files
+- [ ] Order and photograph a real board; open the KiCad export in KiCad and run its DRC
+- [ ] Two art layers in the UI; components on the bottom side
+- [ ] Better routes and shapes; a flow-following bus texture (traces following the image's gradients)
+- [ ] Functional art: a real schematic (e.g. LEDs + MCU) placed and routed in the artwork's style
+
+## License
+
+[MIT](LICENSE). Boards you make with PCB Art are yours.

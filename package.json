@@ -2,12 +2,27 @@
   "name": "pcb-art",
   "private": true,
   "version": "0.1.0",
+  "description": "Turn an image into circuit-board artwork — traces, vias, solder mask and silkscreen that follow the picture — and export Gerbers, KiCad projects and 3D models ready to manufacture.",
+  "keywords": ["pcb", "pcb-art", "gerber", "kicad", "generative-art", "circuit-board", "jlcpcb", "vite"],
+  "license": "MIT",
+  "homepage": "https://amin-hp.github.io/pcbart/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Amin-HP/pcbart.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Amin-HP/pcbart/issues"
+  },
   "type": "module",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "check": "node scripts/check.mjs"
+    "check": "node scripts/check.mjs",
+    "docs:images": "node scripts/docs-images.mjs"
   },
   "devDependencies": {
     "vite": "^8.3.3"

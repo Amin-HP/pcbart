@@ -2,3 +2,7 @@ node_modules
 dist
 .DS_Store
 .venv
+*.local
+.env
+.env.*
+.claude/settings.local.json

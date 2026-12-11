@@ -22,10 +22,21 @@ npm install
 npm run dev      # Vite dev server, http://localhost:5173
 npm run build    # production build (Three.js is a separate lazy chunk)
 npm run check    # headless DRC-style regression check (~5 s) — run after any generator change
+npm run docs:images  # with the dev server running: regenerate the README pictures in docs/images
 ```
 
 Optional Gerber validation (independent parser): see the header of
 `scripts/render_gerbers.py`.
+
+## Public repository
+
+The repo is public under the MIT license (`LICENSE`). `.github/workflows/ci.yml` runs `npm run
+check` and the build on every push and pull request; `pages.yml` deploys `dist/` to GitHub Pages
+(https://amin-hp.github.io/pcbart/) on every push to main, so `vite.config.js` uses `base: './'`
+(relative asset paths work at a root or in `/pcbart/`; don't add absolute `/…` URLs to the app).
+User-facing docs are `README.md` (with pictures in `docs/images/`, made by
+`scripts/docs-images.mjs`) and `docs/batch-and-sheets.md`; keep them in step with UI changes,
+like this file. `CONTRIBUTING.md` is the short version of the conventions below.
 
 ## Stack and conventions
 
@@ -84,13 +95,14 @@ Key files:
 | `src/board/strokeFont.js` | single-stroke font; silkscreen text everywhere (Gerber has no fonts) |
 | `src/main.js` | UI wiring: steps, 1/2 layers and side panels, project save/open, exports, 2D/3D tabs, board side switch |
 | `src/export/cutfile.js` | an uncut sheet's cut lines (broken at tabs), the bit's centre path, tabs, bites and marks as Gerber, DXF (R12) and SVG, for the owner's own router / PCB mill |
+| `scripts/docs-images.mjs` | README pictures from the real app: headless Chrome over CDP against the dev server; boards made in the page from `/src` modules (`BOARDS_PAGE`) |
 | `src/session.js` | the session in IndexedDB (survives reloads), base64 helpers for the batch ZIP in project files |
 
 ### UI look and layout
 
 - Colours are CSS variables at the top of `src/style.css`: dark neutral greys with no hue
-  and a near-white accent (the owner's choice, after graphite + orange felt too much like
-  Claude's own style and navy + cyan wasn't neutral enough). Keep the UI colourless; the
+  and a near-white accent (the owner's choice, after graphite + orange and navy + cyan
+  weren't neutral enough). Keep the UI colourless; the
   board itself and warnings are the only colour. Don't hard-code
   UI colours elsewhere; the 3D scene background and the tone map's `BACKGROUND` in main.js
   mirror the stage colour. Board colours (mask, copper, tone-map swatches) are separate and stay
@@ -148,14 +160,14 @@ and its own copy of the image/tone/texture settings (`SIDE_KEYS`); everything el
 
 ### Batch
 
-The Batch step takes a ZIP of images, usually with a CSV. The real-world case is the owner's
-Muqarnas app (`../Muqarnas`): *Batch download PNGs* gives one transparent PNG per panel,
+The Batch step takes a ZIP of images, usually with a CSV. The real-world case is a companion
+panel-design app (the "panel app" below): its *Batch download PNGs* gives one transparent PNG per panel,
 `parts.csv` (`id, file, piece, print as is, print flipped, width cm, height cm, dpi, source, crc32`)
-and `README.txt`; its *Batch upload* (`src/batch.js` there) reads our result back. What that app
+and `README.txt`; its *Batch upload* reads our result back. What that app
 needs, so don't change these casually:
 
 - **Every input file stays byte-identical under its own name** (only `__MACOSX` and dot files are
-  dropped). Muqarnas compares each PNG's checksum with `parts.csv`, and a match means "unchanged,
+  dropped). The panel app compares each PNG's checksum with `parts.csv`, and a match means "unchanged,
   leave it". So the PNGs and the CSV go back as they came, and `README.txt` too.
 - **Models are named after their image**: `VS-T1-S1-R__x6+6flip.png` → `VS-T1-S1-R__x6+6flip.glb`.
   It matches panels by the ID at the start of the name, and the extension makes it a model.
@@ -193,13 +205,13 @@ The Batch step's *Sheets* view lays pieces out on real boards for a fab (`gen/sh
   in its own window, never hanging from another); cut-outs in a piece aren't used for other pieces.
   Of each layout's first fit, the one that grows the sheet's used box least wins (then the lowest
   bottom edge). *Trim* cuts each sheet down to its pieces. **Space is the spacing, not the
-  algorithm:** on the real Muqarnas panels (Dec 2026) the pieces cover ~40 % of a 200 mm sheet, but
+  algorithm:** on real panels from the panel app (Dec 2026) the pieces cover ~40 % of a 200 mm sheet, but
   grown by half of 7 mm (2 + 3 + 2) they take 93 % of the usable area. 45°/15° turns and shuffled
   orders gained nothing, the box score a few percent. Defaults are now 1.6 mm gap + 2 mm web (the
   owner's pick): 41 + 8 pieces instead of 31 + 18.
 - **Mirror twins** (*Keep flipped pieces beside their twin*, on by default): a panel's as-is and
   flipped pieces are nested as one unit, side by side (`layouts`): the twin turned `360 − rot` is
-  the exact mirror image of the piece, so pairs read as an open book and Muqarnas halves often join
+  the exact mirror image of the piece, so pairs read as an open book and mirrored halves often join
   into one shape. Without this the owner couldn't find the flipped pieces at all: they land
   anywhere, turned their own way, and their art differs. A pair too wide for any sheet falls back
   to single pieces. *Show piece IDs* writes each piece's ID (⇆ = flipped) over the sheet preview
@@ -238,7 +250,7 @@ The Batch step's *Sheets* view lays pieces out on real boards for a fab (`gen/sh
 - **Fab cost (checked Nov 2026, not yet tried with an upload):** JLCPCB counts every piece that can
   be separated (milled, V-cut or drilled apart) as a *different design* and charges per design; an
   older JLCPCB article said $15.2 per design. A JLCPCB page also says customer panels may have at
-  most 10 designs. With the Muqarnas counts (4 + 4, 5 prints) every piece on a sheet is its own
+  most 10 designs. With typical panel counts (4 + 4, 5 prints) every piece on a sheet is its own
   design, so a 65-piece sheet is 65 designs. JLCPCB's free route for prototypes is one rectangular
   outline with no tabs or slots (counted as one design, cut apart by hand): the *Cut it yourself*
   mode below.
@@ -261,7 +273,7 @@ The Batch step's *Sheets* view lays pieces out on real boards for a fab (`gen/sh
   by the bit's radius) and checks every piece is still held by one piece of sheet.
   The cut lines **never go to the fab**: not in the Gerbers (they would make the sheet look like many
   designs), only in `export/cutfile.js`: `-cut.gm1` (Gerber X2 Profile of the pieces' outlines, not the
-  sheet edge, for PCB milling software: the owner's university has a PCB mill), `-cut-marks.gbr`
+  sheet edge, for PCB milling software on desktop and lab PCB mills), `-cut-marks.gbr`
   (fiducial flashes, pin-hole rings, sheet edge: a reference layer, never copper or the mill isolates
   it), `-cut-pins.drl`, `-cut.dxf` (R12 POLYLINEs on CUT_INSIDE / CUT_OUTSIDE / SHEET, CIRCLEs on PINS /
   FIDUCIALS, mm, Y up), `-cut.svg` and `-cut-README.txt` (mark coordinates). All share the fab
@@ -439,10 +451,13 @@ There are no UI tests. What has worked:
   protocol (`--remote-debugging-port`, `Input.dispatchMouseEvent`,
   `DOM.setFileInputFiles`, `Browser.setDownloadBehavior`). Node 22+ has a global `WebSocket`.
 - WebGL in headless Chrome needs `--use-angle=swiftshader --enable-unsafe-swiftshader`.
+- `scripts/docs-images.mjs` is a working example of all of the above (fresh profile, storage
+  cleared per shot, sample picking, file input, 3D); after a visible UI change, rerun it so the
+  README pictures stay current.
 
 ## Gotchas learned the hard way
 
-- The shell on the owner's Mac is **zsh**: `set -- $var` does not split words. Use bash
+- The default macOS shell is **zsh**: `set -- $var` does not split words. Use bash
   scripts or arrays for test matrices (a broken loop once silently re-ran one case).
 - **Test UI changes in `npm run dev` too, not only the build.** A top-level line in `main.js` that
   uses a `const` declared further down throws in dev and stops the whole app from starting, while
@@ -473,7 +488,7 @@ Pours drop copper thinner than `MIN_COPPER` (0.10 mm, params.js) with a round op
 left 0.05 mm hairlines up to 90 mm long along a panel edge; a mitred opening missed them on finely traced
 slanted edges). `fabWarnings` (params.js) warns on these; the default light-area width (`wMin`) and `gridWidth`
 are 0.25 so a new board passes. `clearance` is one value for the whole board, so with any exposed
-texture it must stay ≥ 0.25. At the Muqarnas panels' real size (~28 mm) that leaves one or two
+texture it must stay ≥ 0.25. At the batch panels' typical real size (~28 mm) that leaves one or two
 gold tracks across a 1 mm red band, and the dense 0.1 mm look can't be made in exposed gold.
 
 ## KiCad export
@@ -509,7 +524,7 @@ for the session. Version 2 (no batch) and version 1 files (one `image`, side set
 **Session** (`src/session.js`): the same object, ZIP as raw bytes, is kept in IndexedDB a second
 after every change (`scheduleSave`, called by `recordChange`, `setStep`, counts, sheet settings)
 and when the page is hidden. On start `startSession()` restores it, else loads the default sample
-(*Colour orbs*). The owner lost their work when the tab reloaded after a while (Dec 2026): the
+(*Colour orbs*). Work used to be lost when the tab reloaded after a while (Dec 2026): the
 dev server reloads on every source change, and Chrome discards idle tabs. Nothing is stored while
 `restoring` is true, so a half-restored session never overwrites the good one.
 Projects from before the part list have `icCount`/`passiveCount` instead of `partList`;
@@ -546,7 +561,7 @@ ones from `DEFAULTS`, so old projects keep opening as parameters are added.
 - [x] Sheets: tabs on half the sides, tab and mouse-bite sizes, separate side / top-bottom frame
 - [x] Uncut sheets with mouse bites: cut lines that stop at the tabs, router bit path, the bit's cut shown in the preview
 - [ ] Open a KiCad export in real KiCad 8/9 and run its DRC (`kicad-cli pcb drc`); KiCad
-      isn't installed on the owner's Mac yet
+      wasn't available on the development machine yet
 - [ ] Upload a real Gerber ZIP to JLCPCB/PCBWay and check their viewer; order a test board
 - [ ] Better routes/traces and shapes (the owner's next focus)
 - [ ] Components on the bottom side
