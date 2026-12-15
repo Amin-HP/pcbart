@@ -249,7 +249,7 @@ const SHOTS = {
     // The cat in the app's 3D view, framed tight: a stage about the board's shape.
     await openApp(p, send, 1180, 760);
     await p.js(pickSample('cat'));
-    await p.until(`/Cat/.test(document.querySelector('#project-name').textContent)`, 'the cat sample');
+    await p.until(`/Alex/.test(document.querySelector('#project-name').textContent)`, 'the cat sample');
     await p.until(boardReady, 'the cat board');
     await p.js(click('[data-step=board]'));
     await p.js(setControl('Solder mask', 'black'));
@@ -352,7 +352,7 @@ const SHOTS = {
       cols: 2,
       withSource: true,
       tiles: [
-        { sample: 'cat', params: { maskColor: 'black' }, caption: 'Cat', sub: 'exposed gold traces + traces under the mask, wrapped around the parts' },
+        { sample: 'cat', params: { maskColor: 'black' }, caption: 'Alex', sub: 'exposed gold traces + traces under the mask, wrapped around the parts' },
         { sample: 'text', params: { maskColor: 'green' }, caption: 'Gradient text', sub: 'traces thicker where darker + silkscreen halftone dots' },
         { sample: 'sunset', params: { maskColor: 'purple' }, caption: 'Sunset', sub: 'traces, via density and silkscreen hatch, one texture per tone' },
         { sample: 'orbs', caption: 'Colour orbs', sub: 'traces + silkscreen stipple; the default sample' },

@@ -146,7 +146,7 @@ function orbs() {
 
 // `params` are applied when the sample is picked.
 export const SAMPLES = {
-  cat: { label: 'Cat', make: cat },
+  cat: { label: 'Alex', make: cat },
   text: {
     label: 'Gradient text',
     make: gradientText,
